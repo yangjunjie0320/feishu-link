@@ -35,6 +35,8 @@ _TARGET_LABELS = {
     "instagram.com": "Instagram",
     "x.com": "X",
     "twitter.com": "X",
+    "www.bilibili.com": "Bilibili",
+    "bilibili.com": "Bilibili",
 }
 # Path markers naming the parser endpoint a deep probe stands in for.
 _DEEP_PATH_KINDS = (
@@ -44,6 +46,7 @@ _DEEP_PATH_KINDS = (
     ("/watch", "watch"),
     ("/shorts/", "shorts"),
     ("/status/", "status"),
+    ("/video/", "video"),
 )
 
 

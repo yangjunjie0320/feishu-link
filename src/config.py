@@ -118,10 +118,10 @@ class Settings(BaseSettings):
     # out. All are probed every round; any HTTP status counts as reachable,
     # and results are diagnostic only: they never trigger a node switch.
     net_monitor_deep_urls: list[str] = [
-        "https://www.instagram.com/reel/DeHVj_Lhxjy/",
-        "https://www.instagram.com/api/v1/media/",
-        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-        "https://x.com/i/status/1",
+        "https://www.instagram.com/reel/DalPD_uNXLJ/",
+        "https://www.youtube.com/watch?v=-l28H03fnKk",
+        "https://x.com/saccc_c/status/2082026141620346915",
+        "https://www.bilibili.com/video/BV1h1cDzmEf1/",
     ]
     net_monitor_feishu_url: str = "https://open.feishu.cn"
     net_monitor_chat_id: str = ""  # empty falls back to report_chat_id, then archive_chat_id
