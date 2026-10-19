@@ -122,6 +122,7 @@ class Settings(BaseSettings):
         "https://www.youtube.com/watch?v=-l28H03fnKk",
         "https://x.com/saccc_c/status/2082026141620346915",
         "https://www.bilibili.com/video/BV1h1cDzmEf1/",
+        "https://www.tiktok.com/@bmwfann.1/video/7678386323341708575",
     ]
     net_monitor_feishu_url: str = "https://open.feishu.cn"
     net_monitor_chat_id: str = ""  # empty falls back to report_chat_id, then archive_chat_id
