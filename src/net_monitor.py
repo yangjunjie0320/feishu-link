@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote
@@ -36,6 +36,15 @@ _TARGET_LABELS = {
     "x.com": "X",
     "twitter.com": "X",
 }
+# Path markers naming the parser endpoint a deep probe stands in for.
+_DEEP_PATH_KINDS = (
+    ("/reel/", "reel"),
+    ("/p/", "post"),
+    ("/api/", "API"),
+    ("/watch", "watch"),
+    ("/shorts/", "shorts"),
+    ("/status/", "status"),
+)
 
 
 class ControllerUnavailableError(RuntimeError):
@@ -84,11 +93,30 @@ class ProbeResult:
             return f"失败 {self.status}"
         return f"正常 {self.elapsed_ms}ms"
 
+    def deep_label(self) -> str:
+        path = httpx.URL(self.url).path
+        kind = next((name for marker, name in _DEEP_PATH_KINDS if marker in path), path)
+        return f"{self.label()} {kind}".strip()
+
+    def describe_deep(self) -> str:
+        if self.status is None:
+            return f"深探测 {self.deep_label()} 不通（{self.error}）"
+        return f"深探测 {self.deep_label()} HTTP {self.status} {self.elapsed_ms}ms"
+
+    def deep_cell(self) -> str:
+        # Any HTTP answer, 403/404 included, proves the endpoint is reachable.
+        if self.status is None:
+            return f"失败 {self.short_error()}"
+        return f"可达 {self.status} {self.elapsed_ms}ms"
+
 
 @dataclass(frozen=True)
 class ProbeRound:
     required: list[ProbeResult]
     optional: list[ProbeResult]
+    # Diagnostic only: never counted by healthy(), so a parser endpoint that
+    # times out while the root pages answer does not churn nodes.
+    deep: list[ProbeResult] = field(default_factory=list)
 
     def healthy(self) -> bool:
         if not all(result.passes_required() for result in self.required):
@@ -99,12 +127,19 @@ class ProbeRound:
         return reachable * 2 >= len(self.optional)
 
     def summary(self) -> str:
-        return "；".join(result.describe() for result in [*self.required, *self.optional])
+        parts = [result.describe() for result in [*self.required, *self.optional]]
+        parts += [result.describe_deep() for result in self.deep]
+        return "；".join(parts)
 
     def cells(self) -> list[tuple[str, str]]:
-        return [(r.label(), r.cell(True)) for r in self.required] + [
-            (r.label(), r.cell(False)) for r in self.optional
-        ]
+        return (
+            [(r.label(), r.cell(True)) for r in self.required]
+            + [(r.label(), r.cell(False)) for r in self.optional]
+            + [(f"深探测·{r.deep_label()}", r.deep_cell()) for r in self.deep]
+        )
+
+    def deep_down(self) -> list[ProbeResult]:
+        return [result for result in self.deep if not result.reachable()]
 
     def brief(self) -> str:
         return "，".join(f"{label} {cell}" for label, cell in self.cells())
@@ -139,9 +174,11 @@ def _probe_table(columns: list[tuple[str, ProbeRound]]) -> str:
         "| " + " | ".join(header) + " |",
         "|" + "|".join("---" for _ in header) + "|",
     ]
-    rows = [probes.cells() for _, probes in columns]
-    for index, (label, _) in enumerate(rows[0]):
-        lines.append("| " + " | ".join([label, *(row[index][1] for row in rows)]) + " |")
+    # Columns may differ in their deep probe rows (switch attempts skip them).
+    rows = [dict(probes.cells()) for _, probes in columns]
+    labels = dict.fromkeys(label for _, probes in columns for label, _ in probes.cells())
+    for label in labels:
+        lines.append("| " + " | ".join([label, *(row.get(label, "—") for row in rows)]) + " |")
     return "\n".join(lines)
 
 
@@ -264,12 +301,14 @@ class NetMonitor:
         self._feishu_down_since: datetime | None = None
         self._pending: list[Notice] = []
         self._outage_alerted = False
+        self._deep_index = 0
 
     async def run(self) -> None:
         logger.info(
-            "net monitor started: interval=%ss allowed=%s",
+            "net monitor started: interval=%ss allowed=%s deep_urls=%d (1 per round)",
             self._settings.net_monitor_interval_seconds,
             self._settings.net_monitor_allowed_node_keywords,
+            len(self._settings.net_monitor_deep_urls),
         )
         while True:
             try:
@@ -285,7 +324,7 @@ class NetMonitor:
             node = await self._controller.resolve_node(self._settings.net_monitor_selector_group)
         except ControllerUnavailableError as e:
             logger.warning("net monitor: %s", e)
-            probes = await self._probe_round()
+            probes = await self._probe_round(self._next_deep_url())
             if not probes.healthy():
                 await self._alert_outage(
                     Notice(
@@ -305,7 +344,8 @@ class NetMonitor:
         if not await self._ensure_mode():
             return
 
-        probes = await self._probe_round()
+        deep_url = self._next_deep_url()
+        probes = await self._probe_round(deep_url)
         if not probes.healthy():
             logger.warning(
                 "net monitor probe failed, rechecking in %ss: node=%s %s",
@@ -315,10 +355,15 @@ class NetMonitor:
             )
             await self._sleep(self._settings.net_monitor_confirm_delay_seconds)
             node = await self._controller.resolve_node(self._settings.net_monitor_selector_group)
-            probes = await self._probe_round()
+            probes = await self._probe_round(deep_url)
 
         if probes.healthy() and self._allowed(node):
             logger.info("net monitor ok: node=%s %s", node, probes.summary())
+            for result in probes.deep_down():
+                logger.warning(
+                    "net monitor deep probe unreachable (diagnostic only, node kept): %s",
+                    result.describe_deep(),
+                )
             await self._clear_outage(node, probes)
             return
 
@@ -538,11 +583,24 @@ class NetMonitor:
         )
         return await self._sender.send_to_chat(card, chat_id)
 
-    async def _probe_round(self) -> ProbeRound:
+    def _next_deep_url(self) -> str | None:
+        """Round-robin one deep URL per check, so each parser endpoint is hit
+        only once every len(urls) intervals and the request rate stays flat."""
+        urls = self._settings.net_monitor_deep_urls
+        if not urls:
+            return None
+        url = urls[self._deep_index % len(urls)]
+        self._deep_index = (self._deep_index + 1) % len(urls)
+        return url
+
+    async def _probe_round(self, deep_url: str | None = None) -> ProbeRound:
         required = self._settings.net_monitor_required_urls
         optional = self._settings.net_monitor_optional_urls
-        results = await asyncio.gather(*(self._probe(url, True) for url in [*required, *optional]))
-        return ProbeRound(list(results[: len(required)]), list(results[len(required) :]))
+        deep = [deep_url] if deep_url else []
+        urls = [*required, *optional, *deep]
+        results = list(await asyncio.gather(*(self._probe(url, True) for url in urls)))
+        split = len(required) + len(optional)
+        return ProbeRound(results[: len(required)], results[len(required) : split], results[split:])
 
     def _allowed(self, node: str) -> bool:
         return any(keyword in node for keyword in self._settings.net_monitor_allowed_node_keywords)

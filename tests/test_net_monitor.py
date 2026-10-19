@@ -20,6 +20,12 @@ from src.net_monitor import (
 ANTHROPIC = "https://api.anthropic.com/v1/models"
 OPTIONAL = ["https://www.youtube.com/generate_204", "https://www.instagram.com/", "https://x.com/"]
 FEISHU = "https://open.feishu.cn"
+DEEP = [
+    "https://www.instagram.com/reel/DeHVj_Lhxjy/",
+    "https://www.instagram.com/api/v1/media/",
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "https://x.com/i/status/1",
+]
 
 
 class FakeController:
@@ -64,9 +70,14 @@ class Network:
         self.good_nodes = good_nodes
         self.feishu_up = True
         self.calls = 0
+        self.urls: list[str] = []
+        self.dead_urls: set[str] = set()  # time out even on a good node
 
     async def probe(self, url: str, via_proxy: bool) -> ProbeResult:
         self.calls += 1
+        self.urls.append(url)
+        if url in self.dead_urls:
+            return ProbeResult(url, None, "ConnectTimeout", 10000)
         if not via_proxy:
             return ProbeResult(url, 200 if self.feishu_up else None, "ConnectTimeout", 5)
         if self.controller.current_mode == "direct":
@@ -82,6 +93,7 @@ def settings() -> Settings:
         net_monitor_chat_id="oc_monitor",
         net_monitor_required_urls=[ANTHROPIC],
         net_monitor_optional_urls=OPTIONAL,
+        net_monitor_deep_urls=DEEP,
         net_monitor_feishu_url=FEISHU,
     )
 
@@ -389,3 +401,62 @@ async def test_mihomo_controller_reads_and_patches_mode() -> None:
     assert await controller.mode() == "direct"
     await controller.set_mode("rule")
     assert json.loads(patch.calls.last.request.content) == {"mode": "rule"}
+
+
+def deep_calls(network: Network) -> list[str]:
+    return [url for url in network.urls if url in DEEP]
+
+
+async def test_deep_probes_rotate_one_per_round() -> None:
+    monitor, network, sender = build("台湾 01", DELAYS, {"台湾 01"})
+
+    for _ in range(5):
+        await monitor.check_once()
+
+    assert deep_calls(network) == [*DEEP, DEEP[0]]
+    # feishu + anthropic + 3 optional + 1 deep per round.
+    assert network.calls == 5 * 6
+    sender.send_to_chat.assert_not_awaited()
+
+
+async def test_deep_probe_timeout_is_diagnostic_only(caplog: pytest.LogCaptureFixture) -> None:
+    monitor, network, sender = build("台湾 01", DELAYS, {"台湾 01"})
+    network.dead_urls = set(DEEP)
+    caplog.set_level("INFO", logger="src.net_monitor")
+
+    await monitor.check_once()
+
+    assert network.controller.selected == []
+    sender.send_to_chat.assert_not_awaited()
+    ok = next(r.getMessage() for r in caplog.records if "net monitor ok" in r.getMessage())
+    assert "深探测 Instagram reel 不通（ConnectTimeout）" in ok
+    assert any("deep probe unreachable" in r.getMessage() for r in caplog.records)
+
+
+async def test_switch_attempts_skip_deep_probe_and_table_marks_missing_cell() -> None:
+    monitor, network, sender = build("台湾 01", DELAYS, {"日本 01"})
+
+    await monitor.check_once()
+
+    # Only the first probe and its recheck carry the (same) deep URL.
+    assert deep_calls(network) == [DEEP[0], DEEP[0]]
+    content = sent_cards(sender)[0]["body"]["elements"][0]["content"]
+    assert "| 深探测·Instagram reel | 失败 超时 | — |" in content
+
+
+def test_deep_results_any_http_status_is_reachable() -> None:
+    probes = ProbeRound(
+        [ProbeResult(ANTHROPIC, 401, "", 800)],
+        [],
+        [ProbeResult(DEEP[1], 404, "", 300)],
+    )
+
+    assert probes.healthy()
+    assert probes.cells()[-1] == ("深探测·Instagram API", "可达 404 300ms")
+    assert probes.summary().endswith("；深探测 Instagram API HTTP 404 300ms")
+    assert ProbeResult(DEEP[2], 200, "", 1).deep_label() == "YouTube watch"
+    assert ProbeResult(DEEP[3], 200, "", 1).deep_label() == "X status"
+    timed_out = ProbeResult(DEEP[0], None, "ReadTimeout", 1)
+    assert ProbeRound([ProbeResult(ANTHROPIC, 401, "", 1)], [], [timed_out]).deep_down() == [
+        timed_out
+    ]

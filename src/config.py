@@ -114,6 +114,15 @@ class Settings(BaseSettings):
         "https://www.instagram.com/",
         "https://x.com/",
     ]
+    # Endpoints the parsers really hit; root pages can answer while these time
+    # out. One per round (round-robin), any HTTP status counts as reachable,
+    # and results are diagnostic only: they never trigger a node switch.
+    net_monitor_deep_urls: list[str] = [
+        "https://www.instagram.com/reel/DeHVj_Lhxjy/",
+        "https://www.instagram.com/api/v1/media/",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://x.com/i/status/1",
+    ]
     net_monitor_feishu_url: str = "https://open.feishu.cn"
     net_monitor_chat_id: str = ""  # empty falls back to report_chat_id, then archive_chat_id
 
