@@ -301,11 +301,10 @@ class NetMonitor:
         self._feishu_down_since: datetime | None = None
         self._pending: list[Notice] = []
         self._outage_alerted = False
-        self._deep_index = 0
 
     async def run(self) -> None:
         logger.info(
-            "net monitor started: interval=%ss allowed=%s deep_urls=%d (1 per round)",
+            "net monitor started: interval=%ss allowed=%s deep_urls=%d (all per round)",
             self._settings.net_monitor_interval_seconds,
             self._settings.net_monitor_allowed_node_keywords,
             len(self._settings.net_monitor_deep_urls),
@@ -324,7 +323,7 @@ class NetMonitor:
             node = await self._controller.resolve_node(self._settings.net_monitor_selector_group)
         except ControllerUnavailableError as e:
             logger.warning("net monitor: %s", e)
-            probes = await self._probe_round(self._next_deep_url())
+            probes = await self._probe_round()
             if not probes.healthy():
                 await self._alert_outage(
                     Notice(
@@ -344,8 +343,7 @@ class NetMonitor:
         if not await self._ensure_mode():
             return
 
-        deep_url = self._next_deep_url()
-        probes = await self._probe_round(deep_url)
+        probes = await self._probe_round()
         if not probes.healthy():
             logger.warning(
                 "net monitor probe failed, rechecking in %ss: node=%s %s",
@@ -355,7 +353,7 @@ class NetMonitor:
             )
             await self._sleep(self._settings.net_monitor_confirm_delay_seconds)
             node = await self._controller.resolve_node(self._settings.net_monitor_selector_group)
-            probes = await self._probe_round(deep_url)
+            probes = await self._probe_round()
 
         if probes.healthy() and self._allowed(node):
             logger.info("net monitor ok: node=%s %s", node, probes.summary())
@@ -583,20 +581,10 @@ class NetMonitor:
         )
         return await self._sender.send_to_chat(card, chat_id)
 
-    def _next_deep_url(self) -> str | None:
-        """Round-robin one deep URL per check, so each parser endpoint is hit
-        only once every len(urls) intervals and the request rate stays flat."""
-        urls = self._settings.net_monitor_deep_urls
-        if not urls:
-            return None
-        url = urls[self._deep_index % len(urls)]
-        self._deep_index = (self._deep_index + 1) % len(urls)
-        return url
-
-    async def _probe_round(self, deep_url: str | None = None) -> ProbeRound:
+    async def _probe_round(self) -> ProbeRound:
         required = self._settings.net_monitor_required_urls
         optional = self._settings.net_monitor_optional_urls
-        deep = [deep_url] if deep_url else []
+        deep = self._settings.net_monitor_deep_urls
         urls = [*required, *optional, *deep]
         results = list(await asyncio.gather(*(self._probe(url, True) for url in urls)))
         split = len(required) + len(optional)

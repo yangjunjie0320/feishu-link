@@ -407,15 +407,15 @@ def deep_calls(network: Network) -> list[str]:
     return [url for url in network.urls if url in DEEP]
 
 
-async def test_deep_probes_rotate_one_per_round() -> None:
+async def test_deep_probes_probe_all_each_round() -> None:
     monitor, network, sender = build("台湾 01", DELAYS, {"台湾 01"})
 
     for _ in range(5):
         await monitor.check_once()
 
-    assert deep_calls(network) == [*DEEP, DEEP[0]]
-    # feishu + anthropic + 3 optional + 1 deep per round.
-    assert network.calls == 5 * 6
+    assert deep_calls(network) == DEEP * 5
+    # feishu + anthropic + 3 optional + 4 deep per round.
+    assert network.calls == 5 * 9
     sender.send_to_chat.assert_not_awaited()
 
 
@@ -433,15 +433,16 @@ async def test_deep_probe_timeout_is_diagnostic_only(caplog: pytest.LogCaptureFi
     assert any("deep probe unreachable" in r.getMessage() for r in caplog.records)
 
 
-async def test_switch_attempts_skip_deep_probe_and_table_marks_missing_cell() -> None:
+async def test_switch_attempts_probe_all_deep_urls() -> None:
     monitor, network, sender = build("台湾 01", DELAYS, {"日本 01"})
 
     await monitor.check_once()
 
-    # Only the first probe and its recheck carry the (same) deep URL.
-    assert deep_calls(network) == [DEEP[0], DEEP[0]]
+    # Every round, including each switch attempt, probes all deep URLs.
+    # First check, recheck, then candidates 新加坡 01 and 日本 01.
+    assert deep_calls(network) == DEEP * 4
     content = sent_cards(sender)[0]["body"]["elements"][0]["content"]
-    assert "| 深探测·Instagram reel | 失败 超时 | — |" in content
+    assert "| 深探测·Instagram reel | 失败 超时 | 可达 200 100ms |" in content
 
 
 def test_deep_results_any_http_status_is_reachable() -> None:
