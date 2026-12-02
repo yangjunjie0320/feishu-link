@@ -36,6 +36,8 @@ net_monitor_controller_url: ""   # empty discovers it from the core's -ext-ctl f
 net_monitor_selector_group: "TgfishAPP"
 net_monitor_candidate_group: "自动选择"
 net_monitor_allowed_node_keywords: ["新加坡", "台湾", "日本"]
+# Exclusions override region keywords; these exclude Hong Kong and 5x residential nodes.
+net_monitor_excluded_node_patterns: ["(?i)香港|🇭🇰|\\b(?:HK|HKG|Hong[\\s-]*Kong)\\b","家宽.*(?<![\\d.])5\\s*倍率|(?<![\\d.])5\\s*倍率.*家宽"]
 net_monitor_chat_id: ""          # empty falls back to report_chat_id, then archive_chat_id
 
 # Optional: YouTube Data API v3 key (for duration + channel info)

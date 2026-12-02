@@ -461,3 +461,61 @@ def test_deep_results_any_http_status_is_reachable() -> None:
     assert ProbeRound([ProbeResult(ANTHROPIC, 401, "", 1)], [], [timed_out]).deep_down() == [
         timed_out
     ]
+
+
+EXCLUDED_NODE_PATTERNS = [
+    '(?i)香港|🇭🇰|\\b(?:HK|HKG|Hong[\\s-]*Kong)\\b',
+    '家宽.*(?<![\\d.])5\\s*倍率|(?<![\\d.])5\\s*倍率.*家宽',
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "allowed"),
+    [
+        ("香港 01", False),
+        ("🇭🇰 官网:shangwang.app", False),
+        ("HK 01", False),
+        ("Hong Kong 01", False),
+        ("日本 03 家宽 5倍率", False),
+        ("美国 04 家宽 5 倍率", False),
+        ("日本 03 5倍率 家宽", False),
+        ("日本 01", True),
+        ("台湾 02 家宽", True),
+        ("马来西亚 02 家宽 3倍率", True),
+        ("日本 家宽 15倍率", True),
+        ("日本 家宽 1.5倍率", True),
+    ],
+)
+def test_node_exclusions_override_region_allowlist(name: str, allowed: bool) -> None:
+    monitor, _, _ = build("台湾 01", DELAYS, {"台湾 01"})
+    monitor._settings = monitor._settings.model_copy(update={
+        "net_monitor_allowed_node_keywords": [""],
+        "net_monitor_excluded_node_patterns": EXCLUDED_NODE_PATTERNS,
+    })
+
+    assert monitor._allowed(name) is allowed
+
+
+async def test_switch_skips_fast_excluded_nodes() -> None:
+    delays = {"香港 01": 1, "日本 03 家宽 5倍率": 2, "日本 01": 100}
+    monitor, network, _ = build("台湾 01", delays, set(delays))
+    monitor._settings = monitor._settings.model_copy(update={
+        "net_monitor_allowed_node_keywords": ["香港", "日本", "台湾"],
+        "net_monitor_excluded_node_patterns": EXCLUDED_NODE_PATTERNS,
+    })
+
+    await monitor.check_once()
+
+    assert network.controller.selected == ["日本 01"]
+
+
+async def test_healthy_excluded_current_node_moves_to_allowed_node() -> None:
+    current = "日本 03 家宽 5倍率"
+    monitor, network, _ = build(current, {current: 1, "日本 01": 100}, {current, "日本 01"})
+    monitor._settings = monitor._settings.model_copy(update={
+        "net_monitor_excluded_node_patterns": EXCLUDED_NODE_PATTERNS,
+    })
+
+    await monitor.check_once()
+
+    assert network.controller.selected == ["日本 01"]

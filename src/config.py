@@ -101,6 +101,9 @@ class Settings(BaseSettings):
     net_monitor_selector_group: str = "TgfishAPP"  # group the proxy rules route to
     net_monitor_candidate_group: str = "自动选择"  # group whose members are delay-tested
     net_monitor_allowed_node_keywords: list[str] = ["新加坡", "台湾", "日本"]
+    # Regex exclusions take precedence over the allowed region keywords.
+    net_monitor_excluded_node_patterns: list[str] = []
+    net_monitor_preferred_node_patterns: list[str] = []
     net_monitor_max_switch_attempts: int = Field(default=5, ge=1)
     # The core must run in this mode; anything else (e.g. "direct" after a
     # TgfishVPN restart) bypasses every node and is patched back. Empty disables.

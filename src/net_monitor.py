@@ -309,9 +309,10 @@ class NetMonitor:
 
     async def run(self) -> None:
         logger.info(
-            "net monitor started: interval=%ss allowed=%s deep_urls=%d (all per round)",
+            "net monitor started: interval=%ss allowed=%s excluded=%s deep_urls=%d (all per round)",
             self._settings.net_monitor_interval_seconds,
             self._settings.net_monitor_allowed_node_keywords,
+            self._settings.net_monitor_excluded_node_patterns,
             len(self._settings.net_monitor_deep_urls),
         )
         while True:
@@ -361,6 +362,8 @@ class NetMonitor:
             probes = await self._probe_round()
 
         if probes.healthy() and self._allowed(node):
+            if await self._migrate_to_preferred(node):
+                return
             logger.info("net monitor ok: node=%s %s", node, probes.summary())
             for result in probes.deep_down():
                 logger.warning(
@@ -372,7 +375,7 @@ class NetMonitor:
 
         if probes.healthy():
             keywords = "、".join(self._settings.net_monitor_allowed_node_keywords)
-            reason = f"当前节点不在白名单（{keywords}）"
+            reason = f"当前节点不在允许范围（白名单：{keywords}；排除规则优先）"
         else:
             reason = probes.failure_reason()
         await self._switch(node, reason, probes)
@@ -442,6 +445,40 @@ class NetMonitor:
             )
         return False
 
+    async def _migrate_to_preferred(self, current: str) -> bool:
+        """当前节点健康但不在首选（家宽）范围内时，主动迁移到首选节点。"""
+        if not self._settings.net_monitor_preferred_node_patterns:
+            return False
+        if self._preferred(current):
+            return False
+        group = self._settings.net_monitor_selector_group
+        try:
+            info = await self._controller.group(group)
+        except ControllerUnavailableError as e:
+            logger.warning("net monitor: preferred migration skipped: %s", e)
+            return False
+        members = [str(name) for name in (info.get("all") or [])]
+        preferred = [
+            name
+            for name in members
+            if name != current and self._allowed(name) and self._preferred(name)
+        ][: self._settings.net_monitor_max_switch_attempts]
+        if not preferred:
+            return False
+        for name in preferred:
+            await self._controller.select(group, name)
+            await self._sleep(_SWITCH_SETTLE_SECONDS)
+            probes = await self._probe_round()
+            if probes.healthy():
+                logger.warning(
+                    "net monitor migrated to preferred node: %s -> %s",
+                    current, name,
+                )
+                return True
+        await self._controller.select(group, current)
+        logger.warning("net monitor preferred migration failed, kept %s", current)
+        return False
+
     async def _switch(self, current: str, reason: str, before: ProbeRound) -> None:
         group = self._settings.net_monitor_selector_group
         delays = await self._controller.group_delays(self._settings.net_monitor_candidate_group)
@@ -449,7 +486,9 @@ class NetMonitor:
             (ms, name)
             for name, ms in delays.items()
             if name != current and self._allowed(name)
-        )[: self._settings.net_monitor_max_switch_attempts]
+        )
+        candidates.sort(key=lambda item: (0 if self._preferred(item[1]) else 1, item[0]))
+        candidates = candidates[: self._settings.net_monitor_max_switch_attempts]
         if not candidates:
             await self._alert_outage(
                 Notice(
@@ -596,7 +635,18 @@ class NetMonitor:
         return ProbeRound(results[: len(required)], results[len(required) : split], results[split:])
 
     def _allowed(self, node: str) -> bool:
+        if any(
+            re.search(pattern, node)
+            for pattern in self._settings.net_monitor_excluded_node_patterns
+        ):
+            return False
         return any(keyword in node for keyword in self._settings.net_monitor_allowed_node_keywords)
+
+    def _preferred(self, node: str) -> bool:
+        patterns = self._settings.net_monitor_preferred_node_patterns
+        if not patterns:
+            return False
+        return any(re.search(pattern, node) for pattern in patterns)
 
     def _now_dt(self) -> datetime:
         return datetime.now(tz=self._zone)
