@@ -1,5 +1,7 @@
 import logging
 
+import pytest
+
 from src.ytdlp_options import (
     YtDlpSignalLogger,
     looks_like_cookie_invalidation,
@@ -52,3 +54,24 @@ def test_signal_logger_ignores_ordinary_messages() -> None:
 
     assert signal_logger.cookie_invalid is False
     assert signal_logger.rate_limited is False
+
+
+def test_signal_logger_forwards_a_repeated_warning_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    signal_logger = YtDlpSignalLogger(logging.getLogger("test-ytdlp-signal"), prefix="p: ")
+    message = "[youtube] The provided YouTube account cookies are no longer valid."
+
+    with caplog.at_level(logging.DEBUG, logger="test-ytdlp-signal"):
+        for _ in range(3):
+            signal_logger.warning(message)
+        signal_logger.warning("[youtube] Some other warning")
+
+    levels = [(record.levelno, record.getMessage()) for record in caplog.records]
+    assert levels == [
+        (logging.WARNING, f"p: {message}"),
+        (logging.DEBUG, f"p: {message}"),
+        (logging.DEBUG, f"p: {message}"),
+        (logging.WARNING, "p: [youtube] Some other warning"),
+    ]
+    assert signal_logger.cookie_invalid is True

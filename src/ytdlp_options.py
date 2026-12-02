@@ -38,7 +38,8 @@ class YtDlpSignalLogger:
     yt-dlp surfaces "cookies no longer valid" via ``logger.warning`` (not the
     raised exception, which only carries the downstream rate-limit), so callers
     must inspect ``cookie_invalid`` after the run in addition to the exception
-    text. A fresh instance is created per yt-dlp call.
+    text. A fresh instance is created per yt-dlp call. A warning repeated
+    verbatim within one run is forwarded at WARNING once, then at DEBUG.
     """
 
     def __init__(self, delegate: logging.Logger, prefix: str = "yt-dlp: ") -> None:
@@ -46,6 +47,7 @@ class YtDlpSignalLogger:
         self._prefix = prefix
         self.cookie_invalid = False
         self.rate_limited = False
+        self._warned: set[str] = set()
 
     def _scan(self, msg: str) -> None:
         if looks_like_cookie_invalidation(msg):
@@ -63,6 +65,13 @@ class YtDlpSignalLogger:
 
     def warning(self, msg: str) -> None:
         self._scan(msg)
+        # yt-dlp repeats the same warning on every continuation request (one
+        # comment fetch logged "cookies are no longer valid" ~30 times). Keep
+        # the first at WARNING; repeats within this run drop to DEBUG.
+        if msg in self._warned:
+            self._delegate.debug("%s%s", self._prefix, msg)
+            return
+        self._warned.add(msg)
         self._delegate.warning("%s%s", self._prefix, msg)
 
     def error(self, msg: str) -> None:
