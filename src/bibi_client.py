@@ -16,6 +16,7 @@ import httpx
 
 from .bibi_models import (
     ChapterSummaryFetchResult,
+    SummaryProvenance,
     SummaryResult,
     parse_chapter_summary_response,
 )
@@ -51,6 +52,12 @@ _OUTPUT_INSTRUCTIONS = """\
 - 允许使用多级无序列表，用缩进表达层级。
 - 无序列表只能使用 "-", 不要使用 "*" 或 "+"。
 - 不要使用编号列表。"""
+
+
+_NOTE_PROMPT = (
+    "请结合笔记全部图片与正文总结图文内容。用笔记或图片称呼来源，"
+    "不要使用视频口吻，不要生成时间轴或时间戳。"
+)
 
 
 class BibiAPIError(Exception):
@@ -158,8 +165,41 @@ class BibiClient:
             prompt: Custom prompt. Falls back to settings.default_prompt.
 
         Returns:
-            SummaryResult with the AI-generated summary.
+            SummaryResult with the AI-generated summary and what was requested.
         """
+        result = await self._summarize(video_url, prompt)
+        return replace(
+            result, provenance=self._provenance(video_url, prompt, reused=result.from_cache)
+        )
+
+    def _provenance(
+        self, video_url: str, prompt: str | None, *, reused: bool
+    ) -> SummaryProvenance:
+        """Describe the request from the same promptConfig that is sent."""
+        model = self._settings.bibigpt_model
+        if detect_platform(video_url) == "xiaohongshu":
+            config = _note_prompt_config(model)
+        else:
+            base_prompt = (prompt or self._settings.bibigpt_default_prompt).strip()
+            effective_prompt = _with_output_instructions(base_prompt) if base_prompt else ""
+            config = _web_prompt_config(effective_prompt, model=model)
+        return SummaryProvenance(
+            requested_model=str(config["model"]),
+            prompt=str(config["customPrompt"]),
+            parameters=(
+                ("输出语言", str(config["outputLanguage"])),
+                ("详细程度", str(config["detailLevel"])),
+                ("时间戳", "开" if config["showTimestamp"] else "关"),
+                ("emoji", "开" if config["showEmoji"] else "关"),
+            ),
+            reused=reused,
+        )
+
+    async def _summarize(
+        self,
+        video_url: str,
+        prompt: str | None = None,
+    ) -> SummaryResult:
         if self._cookie_error and self._settings.bibigpt_access_mode != "browser":
             raise AuthenticationError(0, self._cookie_error)
 
@@ -484,6 +524,16 @@ class BibiClient:
         """Prefer an existing summary using isRefresh=false. The endpoint can
         still generate on a cache miss. Return None on failure so callers can
         fall back to the content pipeline or full summarize()."""
+        result = await self._summarize_cached(video_url, prompt)
+        if result is None:
+            return None
+        return replace(result, provenance=self._provenance(video_url, prompt, reused=True))
+
+    async def _summarize_cached(
+        self,
+        video_url: str,
+        prompt: str | None = None,
+    ) -> SummaryResult | None:
         if self._cookie_error and self._settings.bibigpt_access_mode != "browser":
             return None
         video_url = _summary_request_url(video_url)
@@ -779,13 +829,10 @@ class BibiClient:
                        for image in images)
         ):
             raise BibiAPIError(200, "BibiGPT did not return verified images for this note.")
-        settings = _web_prompt_config(
-            "请结合笔记全部图片与正文总结图文内容。用笔记或图片称呼来源，"
-            "不要使用视频口吻，不要生成时间轴或时间戳。",
-            model=self._settings.bibigpt_model, refresh=True,
-        )
-        settings.update(customPromptTitle="图文笔记", showTimestamp=False)
-        payload = {"url": url, "promptConfig": settings}
+        payload = {
+            "url": url,
+            "promptConfig": _note_prompt_config(self._settings.bibigpt_model),
+        }
         try:
             if self._settings.bibigpt_access_mode == "browser":
                 result = await self._content_pipeline_call("summarize", payload)
@@ -1246,6 +1293,12 @@ def _looks_like_missing_transcript_response(content: str) -> bool:
             "粘贴文本",
         )
     )
+
+
+def _note_prompt_config(model: str) -> dict[str, Any]:
+    settings = _web_prompt_config(_NOTE_PROMPT, model=model, refresh=True)
+    settings.update(customPromptTitle="图文笔记", showTimestamp=False)
+    return settings
 
 
 def _web_prompt_config(prompt: str, *, model: str = "", refresh: bool = False) -> dict[str, Any]:

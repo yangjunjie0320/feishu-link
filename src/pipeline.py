@@ -6,6 +6,7 @@ import logging
 import re
 import time
 from collections import OrderedDict
+from dataclasses import replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -883,6 +884,11 @@ class Pipeline:
             expires_at, cached_result = cached
             if expires_at > now:
                 logger.info("using recent summary cache: url=%s message_id=%s", url, message_id)
+                if cached_result.provenance is not None:
+                    return replace(
+                        cached_result,
+                        provenance=replace(cached_result.provenance, reused=True),
+                    )
                 return cached_result
             self._recent_summaries.pop(key, None)
         failed = self._summary_failures.get(key)

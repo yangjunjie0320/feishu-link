@@ -35,6 +35,18 @@ class ChapterSummaryFetchResult:
 
 
 @dataclass(frozen=True)
+class SummaryProvenance:
+    """What we asked BibiGPT for. BibiGPT neither reports nor stores the model
+    that actually ran, so this records the request, taken from the promptConfig
+    that was sent."""
+
+    requested_model: str
+    prompt: str  # custom prompt as sent; empty means BibiGPT's built-in prompt
+    parameters: tuple[tuple[str, str], ...] = ()
+    reused: bool = False  # an existing record, possibly made with other settings
+
+
+@dataclass(frozen=True)
 class SummaryResult:
     content: str
     model: str
@@ -42,6 +54,7 @@ class SummaryResult:
     from_cache: bool
     video_url: str
     content_id: str = ""
+    provenance: SummaryProvenance | None = None
 
     @classmethod
     def from_web_response(cls, data: dict[str, Any], video_url: str) -> SummaryResult:

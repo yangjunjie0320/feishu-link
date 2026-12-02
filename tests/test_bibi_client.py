@@ -1132,3 +1132,61 @@ async def test_summarize_cached_returns_none_on_empty_summary(monkeypatch, tmp_p
     monkeypatch.setattr(BibiClient, "_browser_fetch_json", fake_browser_fetch)
 
     assert await BibiClient(settings).summarize_cached("https://youtu.be/abc123") is None
+
+
+async def test_summarize_records_the_requested_model_and_builtin_prompt(
+    tmp_path, monkeypatch
+) -> None:
+    calls = _scripted_browser_fetch(monkeypatch, ["- ok"])
+    settings = _browser_settings(tmp_path).model_copy(
+        update={"bibigpt_model": "google/gemini-4-neon"}
+    )
+
+    result = await BibiClient(settings).summarize("https://youtu.be/abc")
+
+    sent = calls[0]["0"]["json"]["promptConfig"]
+    assert result.provenance is not None
+    assert result.provenance.requested_model == sent["model"] == "google/gemini-4-neon"
+    assert result.provenance.prompt == sent["customPrompt"] == ""
+    assert result.provenance.reused is False
+    assert dict(result.provenance.parameters) == {
+        "输出语言": "中文", "详细程度": "1500", "时间戳": "开", "emoji": "关",
+    }
+
+
+async def test_summarize_records_the_custom_prompt_exactly_as_sent(tmp_path, monkeypatch) -> None:
+    calls = _scripted_browser_fetch(monkeypatch, ["- ok"])
+
+    result = await BibiClient(_browser_settings(tmp_path)).summarize(
+        "https://youtu.be/abc", prompt="只列三个要点"
+    )
+
+    sent = calls[0]["0"]["json"]["promptConfig"]
+    assert result.provenance is not None
+    assert result.provenance.prompt == sent["customPrompt"]
+    assert result.provenance.prompt.startswith("只列三个要点")
+    assert "输出要求" in result.provenance.prompt
+
+
+async def test_summarize_cached_marks_the_result_as_reused(tmp_path, monkeypatch) -> None:
+    _scripted_browser_fetch(monkeypatch, ["- stored"])
+
+    result = await BibiClient(_browser_settings(tmp_path)).summarize_cached("https://youtu.be/abc")
+
+    assert result is not None
+    assert result.provenance is not None
+    assert result.provenance.reused is True
+
+
+def test_note_provenance_matches_the_note_prompt_config(tmp_path) -> None:
+    from src.bibi_client import _note_prompt_config
+
+    client = BibiClient(_browser_settings(tmp_path))
+    url = "https://www.xiaohongshu.com/explore/65f0c0de000000001203a1b2"
+
+    provenance = client._provenance(url, None, reused=False)
+
+    sent = _note_prompt_config(client._settings.bibigpt_model)
+    assert provenance.prompt == sent["customPrompt"]
+    assert "图文" in provenance.prompt
+    assert dict(provenance.parameters)["时间戳"] == "关"
