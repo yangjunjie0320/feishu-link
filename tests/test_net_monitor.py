@@ -519,3 +519,78 @@ async def test_healthy_excluded_current_node_moves_to_allowed_node() -> None:
     await monitor.check_once()
 
     assert network.controller.selected == ["日本 01"]
+
+
+def prefer_residential(monitor: NetMonitor, **extra: Any) -> None:
+    monitor._settings = monitor._settings.model_copy(update={
+        "net_monitor_allowed_node_keywords": ["台湾", "日本"],
+        "net_monitor_preferred_node_patterns": ["家宽"],
+        **extra,
+    })
+
+
+async def test_healthy_non_preferred_node_migrates_to_preferred_node() -> None:
+    delays = {"台湾 01": 100, "日本 02 家宽": 200}
+    monitor, network, sender = build("台湾 01", delays, set(delays))
+    prefer_residential(monitor)
+
+    await monitor.check_once()
+
+    assert network.controller.selected == ["日本 02 家宽"]
+    sender.send_to_chat.assert_not_awaited()
+
+
+async def test_healthy_preferred_node_is_left_alone() -> None:
+    delays = {"台湾 01": 100, "日本 02 家宽": 200}
+    monitor, network, _ = build("日本 02 家宽", delays, set(delays))
+    prefer_residential(monitor)
+
+    await monitor.check_once()
+
+    assert network.controller.selected == []
+
+
+async def test_failed_preferred_migration_restores_the_current_node() -> None:
+    delays = {"台湾 01": 100, "日本 02 家宽": 200, "台湾 03 家宽": 300}
+    monitor, network, sender = build("台湾 01", delays, {"台湾 01"})
+    prefer_residential(monitor)
+
+    await monitor.check_once()
+
+    assert network.controller.selected == ["日本 02 家宽", "台湾 03 家宽", "台湾 01"]
+    sender.send_to_chat.assert_not_awaited()
+
+
+async def test_preferred_migration_skips_excluded_and_disallowed_nodes() -> None:
+    delays = {"台湾 01": 100, "日本 03 家宽 5倍率": 50, "泰国02 家宽": 60}
+    monitor, network, _ = build("台湾 01", delays, set(delays))
+    prefer_residential(monitor, net_monitor_excluded_node_patterns=EXCLUDED_NODE_PATTERNS)
+
+    await monitor.check_once()
+
+    assert network.controller.selected == []
+
+
+async def test_preferred_migration_is_skipped_when_the_group_cannot_be_read() -> None:
+    delays = {"台湾 01": 100, "日本 02 家宽": 200}
+    monitor, network, sender = build("台湾 01", delays, set(delays))
+    prefer_residential(monitor)
+    network.controller.group = AsyncMock(  # type: ignore[method-assign]
+        side_effect=ControllerUnavailableError("controller down")
+    )
+
+    await monitor.check_once()
+
+    assert network.controller.selected == []
+    sender.send_to_chat.assert_not_awaited()
+
+
+async def test_switch_tries_preferred_nodes_before_faster_ones() -> None:
+    delays = {"台湾 01": 10, "日本 01": 50, "日本 02 家宽": 200}
+    monitor, network, sender = build("台湾 01", delays, {"日本 01", "日本 02 家宽"})
+    prefer_residential(monitor)
+
+    await monitor.check_once()
+
+    assert network.controller.selected == ["日本 02 家宽"]
+    assert sent_titles(sender) == ["网络监控：已切换节点"]

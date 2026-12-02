@@ -84,6 +84,31 @@ def test_url_tightly_followed_by_feishu_mention_is_trimmed(s: Settings) -> None:
     ]
 
 
+def test_urls_glued_without_a_separator_are_split(s: Settings) -> None:
+    content = json.dumps({
+        "text": "https://youtu.be/dQw4w9WgXcQhttps://www.bilibili.com/video/BV1xx411c7mD?p=2 看看"
+    })
+
+    assert extract_urls("text", content, s) == [
+        "https://youtu.be/dQw4w9WgXcQ",
+        "https://www.bilibili.com/video/BV1xx411c7mD?p=2",
+    ]
+
+
+def test_http_inside_a_query_value_splits_the_url(s: Settings) -> None:
+    # Known cost of splitting glued links: an unencoded nested URL is cut too.
+    content = json.dumps({"text": "https://example.com/r?to=https://foo.com/a"})
+
+    assert extract_urls("text", content, s) == ["https://example.com/r?to=", "https://foo.com/a"]
+
+
+def test_square_brackets_end_a_url(s: Settings) -> None:
+    # Known cost: brackets are not URL characters, so the match stops there.
+    content = json.dumps({"text": "https://example.com/a[1]/b"})
+
+    assert extract_urls("text", content, s) == ["https://example.com/a"]
+
+
 def test_extract_prompt_removes_video_url_and_mention() -> None:
     url = "https://youtu.be/dQw4w9WgXcQ"
     content = json.dumps({"text": f"@_user_1 {url} summarize in Chinese"})
