@@ -61,6 +61,14 @@ link_allowlist:
 link_blacklist:
   - "localhost"
   - "127\\.0\\.0\\.1"
+  # Pages that give nothing anonymously or carry no single piece of content
+  # (2026-12-03, see DESIGN.md). Matched links are ignored without a reply.
+  - 'instagram\.com/(?!(?:p|reel|reels|tv|stories)/)[^/?#]+/?(?:[?#]|$)'  # profile
+  - 'instagram\.com/[^/?#]+/reels/?(?:[?#]|$)'                            # profile reels tab
+  - 'instagram\.com/stories/'                                             # stories
+  - 'tiktok\.com/@[^/?#]+/?(?:[?#]|$)'                                     # profile
+  - 'bilibili\.com/opus/'                                                 # image-text dynamics
+  - '^https?://(?:www\.)?(?:youtube|x|twitter)\.com/?(?:[?#]|$)'          # site home pages
 
 log_level: INFO
 log_dir: logs

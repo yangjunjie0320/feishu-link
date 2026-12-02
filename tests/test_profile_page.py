@@ -330,3 +330,11 @@ def test_post_card_has_no_comment_button() -> None:
 
     assert actions == []
 
+
+def test_example_config_blacklist_hits_only_the_hard_cases() -> None:
+    settings = Settings.from_yaml("config.example.yaml")
+
+    for url in BLACKLISTED:
+        assert settings.is_blacklisted(url), url
+    for url in [*NOW_SUPPORTED, *CONTENT]:
+        assert not settings.is_blacklisted(url), url
