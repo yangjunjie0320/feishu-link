@@ -34,7 +34,7 @@ from typing import Any
 
 import httpx
 
-from .browser_session import BrowserUnavailableError, persistent_context
+from .browser_session import BrowserUnavailableError, goto_settled, persistent_context
 from .config import Settings
 from .cookie_utils import playwright_cookies_from_file
 from .time_utils import format_beijing, now_utc
@@ -533,7 +533,9 @@ class TikTokCommentClient:
 
                 page.on("response", on_response)
                 try:
-                    await page.goto(page_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    await goto_settled(
+                        page, page_url, wait_until="domcontentloaded", timeout=timeout_ms
+                    )
                     await self._settle_page(page, timeout_ms)
                     await self._check_page_state(page)
                     await self._activate_comment_panel(page, timeout_ms)

@@ -153,6 +153,30 @@ async def _reap_orphans(profile_path: Path) -> None:
             logger.warning("SIGKILL failed for orphan Chromium pid=%d: %s", pid, exc)
 
 
+def _consume_outcome(task: asyncio.Future[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+async def goto_settled(page: Any, url: str, **kwargs: Any) -> Any:
+    """``page.goto`` that leaves no orphaned future when the caller is cancelled.
+
+    Playwright waits for the navigation result with ``asyncio.wait``, so
+    cancelling the awaiting task does not cancel Playwright's own future.
+    Closing the context afterwards sets ``TargetClosedError`` on that future
+    with nobody left to read it, and asyncio logs "Future exception was never
+    retrieved". Running the navigation as its own shielded task keeps a reader
+    attached: on cancellation the caller still sees ``CancelledError`` at once,
+    and the task collects the error once the context closes.
+    """
+    navigation = asyncio.ensure_future(page.goto(url, **kwargs))
+    try:
+        return await asyncio.shield(navigation)
+    except asyncio.CancelledError:
+        navigation.add_done_callback(_consume_outcome)
+        raise
+
+
 @asynccontextmanager
 async def persistent_context(
     profile_dir: str,

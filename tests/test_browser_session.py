@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import gc
 import signal
 import subprocess
 from pathlib import Path
@@ -133,3 +135,64 @@ async def test_reap_orphans_ignores_kill_failures(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(browser_session, "_ORPHAN_TERM_GRACE_SECONDS", 0)
 
     await browser_session._reap_orphans(Path("browser-data/tiktok"))
+
+
+class _PlaywrightLikePage:
+    """Mimics Playwright's goto: the result future is awaited through
+    asyncio.wait, so cancelling the caller leaves that future pending."""
+
+    def __init__(self) -> None:
+        self.result: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+    async def goto(self, url: str, **kwargs: object) -> str:
+        await asyncio.wait({self.result})
+        return self.result.result()
+
+
+async def _orphaned_exceptions(navigate: object) -> list[dict[str, object]]:
+    seen: list[dict[str, object]] = []
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: seen.append(context))
+    try:
+        page = _PlaywrightLikePage()
+        caller = asyncio.create_task(navigate(page))  # type: ignore[operator]
+        await asyncio.sleep(0)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        # The context closes after the caller is gone.
+        page.result.set_exception(RuntimeError("Target page, context or browser has been closed"))
+        del page, caller
+        for _ in range(3):
+            await asyncio.sleep(0)
+            gc.collect()
+    finally:
+        loop.set_exception_handler(previous)
+    return seen
+
+
+async def test_plain_goto_orphans_the_close_error_when_cancelled() -> None:
+    # Documents the Playwright behaviour goto_settled exists to contain.
+    seen = await _orphaned_exceptions(lambda page: page.goto("https://example.com"))
+
+    assert [context["message"] for context in seen] == ["Future exception was never retrieved"]
+
+
+async def test_goto_settled_collects_the_close_error_when_cancelled() -> None:
+    seen = await _orphaned_exceptions(
+        lambda page: browser_session.goto_settled(page, "https://example.com")
+    )
+
+    assert seen == []
+
+
+async def test_goto_settled_returns_result_and_propagates_errors() -> None:
+    page = _PlaywrightLikePage()
+    page.result.set_result("response")
+    assert await browser_session.goto_settled(page, "https://example.com") == "response"
+
+    failing = _PlaywrightLikePage()
+    failing.result.set_exception(RuntimeError("net::ERR_FAILED"))
+    with pytest.raises(RuntimeError, match="ERR_FAILED"):
+        await browser_session.goto_settled(failing, "https://example.com")

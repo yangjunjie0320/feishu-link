@@ -10,7 +10,7 @@ from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from typing import Any
 
-from .browser_session import BrowserUnavailableError, persistent_context
+from .browser_session import BrowserUnavailableError, goto_settled, persistent_context
 from .config import Settings
 
 logger = logging.getLogger(__name__)
@@ -318,7 +318,8 @@ async def refresh_cookies(
             # load would just re-export the same expiring cookie, while a visit
             # lets the site rotate/renew the session.
             page = context.pages[0] if context.pages else await context.new_page()
-            await page.goto(
+            await goto_settled(
+                page,
                 profile.site_url,
                 wait_until="domcontentloaded",
                 timeout=timeout_ms,
@@ -454,7 +455,9 @@ async def browser_login(platform: str, settings: Settings) -> bool:
             channel=settings.cookie_refresh_browser_channel or None,
         ) as context:
             page = context.pages[0] if context.pages else await context.new_page()
-            await page.goto(profile.site_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            await goto_settled(
+                page, profile.site_url, wait_until="domcontentloaded", timeout=timeout_ms
+            )
             logger.info(
                 "Log in to %s in the opened window; waiting up to %ds for session cookies",
                 platform,

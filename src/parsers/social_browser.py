@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
-from ..browser_session import BrowserUnavailableError, persistent_context
+from ..browser_session import BrowserUnavailableError, goto_settled, persistent_context
 from ..card_metadata import card_result, merge_metadata, missing_card_metrics
 from ..config import Settings
 from ..cookie_utils import playwright_cookies_from_file
@@ -266,7 +266,8 @@ class SocialBrowserParser:
                     page.on("response", on_response)
                     page.on("framenavigated", on_frame_navigated)
                     try:
-                        response = await page.goto(
+                        response = await goto_settled(
+                            page,
                             url,
                             wait_until="domcontentloaded",
                             timeout=max(1, int(work_budget * 1000)),

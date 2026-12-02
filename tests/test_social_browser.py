@@ -164,13 +164,16 @@ async def test_browser_timeout_leaves_time_for_context_cleanup(
 ) -> None:
     page = FakePage()
     _, _, closed = _install_context(monkeypatch, page, close_delay=0.01)
-    navigate_cancelled = asyncio.Event()
+    navigation_ended = asyncio.Event()
 
     async def hang(*args: Any, **kwargs: Any) -> None:
+        # Like Playwright, the navigation outlives its cancelled caller and
+        # only ends once the context closes (see browser_session.goto_settled).
         try:
-            await asyncio.Event().wait()
+            await closed.wait()
+            raise RuntimeError("Target page, context or browser has been closed")
         finally:
-            navigate_cancelled.set()
+            navigation_ended.set()
 
     page.goto.side_effect = hang
     parser = social_browser.SocialBrowserParser(_settings(tmp_path, card_browser_timeout=0.12))
@@ -179,8 +182,9 @@ async def test_browser_timeout_leaves_time_for_context_cleanup(
         await parser.parse(_URL)
 
     assert time.monotonic() - started < 0.2
-    assert navigate_cancelled.is_set()
     assert closed.is_set()
+    await asyncio.sleep(0)
+    assert navigation_ended.is_set()
     assert not page.listeners
 
 

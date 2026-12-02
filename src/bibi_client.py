@@ -19,7 +19,7 @@ from .bibi_models import (
     SummaryResult,
     parse_chapter_summary_response,
 )
-from .browser_session import BrowserUnavailableError, persistent_context
+from .browser_session import BrowserUnavailableError, goto_settled, persistent_context
 from .config import Settings
 from .cookie_refresh import write_netscape
 from .cookie_utils import get_cookie_header, playwright_cookies_from_file
@@ -867,7 +867,8 @@ class BibiClient:
                     await request_context.add_cookies(await context.cookies())
                     cookies_initialized = True
                     page = await request_context.new_page()
-                    await page.goto(
+                    await goto_settled(
+                        page,
                         self._routes.browser_page_url,
                         wait_until="domcontentloaded",
                         timeout=timeout_ms,
