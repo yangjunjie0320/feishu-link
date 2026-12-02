@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qs, urlencode, urlparse
 
+from .bibi_models import SummaryProvenance
 from .card_metadata import is_placeholder
 from .parsers.base import LinkMetadata, MediaType
 from .platforms import detect_platform, normalize_url
@@ -163,3 +164,30 @@ def supports_summary(meta: LinkMetadata) -> bool:
 
 def summary_key(url: str) -> str:
     return note_key(url) or canonical_summary_url(url)
+
+
+_PROVENANCE_PROMPT_LIMIT = 4000
+
+
+def summary_provenance_footer(provenance: SummaryProvenance) -> tuple[str, tuple[str, str]]:
+    """Render what was requested as a one-line footnote and a folded panel.
+
+    The model shown is the requested one: BibiGPT does not report which model
+    actually ran. A built-in prompt cannot be shown because the platform does
+    not publish it.
+    """
+    model = provenance.requested_model.strip() or "BibiGPT 默认"
+    origin = (
+        "复用已有结果，生成时的模型和提示词可能不同" if provenance.reused else "新生成"
+    )
+    footnote = f"模型 {model} · {origin}"
+
+    prompt = provenance.prompt.strip()
+    if len(prompt) > _PROVENANCE_PROMPT_LIMIT:
+        prompt = prompt[:_PROVENANCE_PROMPT_LIMIT].rstrip() + "\n（提示词过长，已截断）"
+    lines = [prompt or "BibiGPT 内置提示词，平台未公开原文。"]
+    if provenance.parameters:
+        lines.append("")
+        lines.append("**传入参数**")
+        lines.extend(f"- {name}：{value}" for name, value in provenance.parameters)
+    return footnote, ("提示词", "\n".join(lines))

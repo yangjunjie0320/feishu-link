@@ -89,7 +89,12 @@ def build_markdown_card(
     panel_title: str = "正文",
     sectioned: bool = False,
     extra_links: Sequence[tuple[str, str]] = (),
+    footnote: str = "",
+    details: tuple[str, str] | None = None,
 ) -> str:
+    """footnote is one grey line after the links; details is a (title, markdown)
+    panel folded at the very end. Both use only constructs other cards already
+    send, so a rejected element cannot cost the whole card."""
     safe_title = _strip_emoji_symbols(title).strip() or "Summary"
     content = _normalize_summary_markdown(markdown)
     if collapsed:
@@ -132,6 +137,15 @@ def build_markdown_card(
                 "tag": "markdown",
                 "content": " · ".join(f"[{label}]({url})" for label, url in links),
             }
+        )
+    safe_footnote = _strip_emoji_symbols(footnote).strip()
+    if safe_footnote:
+        elements.append(
+            {"tag": "markdown", "content": f"<font color='grey'>{escape(safe_footnote)}</font>"}
+        )
+    if details is not None and details[1].strip():
+        elements.append(
+            _build_section_panel(details[0], _strip_emoji_symbols(details[1]).strip())
         )
 
     card: dict[str, object] = {

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -15,9 +16,11 @@ from src.bibi_client import (
 from src.bibi_models import (
     ChapterSummaryFetchResult,
     ChapterSummarySection,
+    SummaryProvenance,
     SummaryResult,
     Usage,
 )
+from src.card import card_message_wire_size
 from src.comment_analyzer import CommentAnalysisError
 from src.config import Settings
 from src.listener import CardActionEvent, MessageEvent
@@ -790,6 +793,37 @@ async def test_summary_recent_cache_serves_repeat_without_bibigpt() -> None:
     assert pipeline._bibi_client.summarize.await_count == 1
     chats = [call.args[1] for call in pipeline._sender.send.await_args_list]
     assert chats == ["oc_chat", "oc_other_chat"]
+
+
+async def test_summary_card_shows_model_then_marks_the_cached_repeat_as_reused() -> None:
+    pipeline = _summary_pipeline_with(Settings())
+    fresh = replace(
+        _summary_result(),
+        provenance=SummaryProvenance(
+            requested_model="google/gemini-4-neon",
+            prompt="",
+            parameters=(("输出语言", "中文"),),
+        ),
+    )
+    pipeline._bibi_client.summarize = AsyncMock(return_value=fresh)  # type: ignore[method-assign]
+    url = "https://youtu.be/abc123"
+
+    await pipeline._try_send_bibigpt_summary(url, _summary_event())
+    await pipeline._try_send_bibigpt_summary(url, _other_summary_event())
+
+    cards = [json.loads(call.args[0]) for call in pipeline._sender.send.await_args_list]
+    summary_cards = [c for c in cards if c["header"]["title"]["content"] == "BibiGPT 总结"]
+    footnotes = [c["body"]["elements"][-2]["content"] for c in summary_cards]
+    assert footnotes == [
+        "<font color='grey'>模型 google/gemini-4-neon · 新生成</font>",
+        "<font color='grey'>模型 google/gemini-4-neon"
+        " · 复用已有结果，生成时的模型和提示词可能不同</font>",
+    ]
+    for card in summary_cards:
+        panel = card["body"]["elements"][-1]
+        assert panel["header"]["title"]["content"] == "**提示词**"
+        assert panel["expanded"] is False
+        assert card_message_wire_size(json.dumps(card, ensure_ascii=False)) < 30 * 1024
 
 
 async def test_summary_failure_cooldown_answers_repeat_without_bibigpt(
