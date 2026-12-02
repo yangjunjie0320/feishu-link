@@ -795,7 +795,7 @@ async def test_summary_recent_cache_serves_repeat_without_bibigpt() -> None:
     assert chats == ["oc_chat", "oc_other_chat"]
 
 
-async def test_summary_card_shows_model_then_marks_the_cached_repeat_as_reused() -> None:
+async def test_summary_card_shows_only_the_requested_model() -> None:
     pipeline = _summary_pipeline_with(Settings())
     fresh = replace(
         _summary_result(),
@@ -813,16 +813,11 @@ async def test_summary_card_shows_model_then_marks_the_cached_repeat_as_reused()
 
     cards = [json.loads(call.args[0]) for call in pipeline._sender.send.await_args_list]
     summary_cards = [c for c in cards if c["header"]["title"]["content"] == "BibiGPT 总结"]
-    footnotes = [c["body"]["elements"][-2]["content"] for c in summary_cards]
-    assert footnotes == [
-        "<font color='grey'>模型 google/gemini-4-neon · 新生成</font>",
-        "<font color='grey'>模型 google/gemini-4-neon"
-        " · 复用已有结果，生成时的模型和提示词可能不同</font>",
-    ]
+    footnotes = [c["body"]["elements"][-1]["content"] for c in summary_cards]
+    # The cached repeat is labelled the same way: no fresh/reused wording.
+    assert footnotes == ["<font color='grey'>google/gemini-4-neon</font>"] * 2
     for card in summary_cards:
-        panel = card["body"]["elements"][-1]
-        assert panel["header"]["title"]["content"] == "**提示词**"
-        assert panel["expanded"] is False
+        assert "提示词" not in json.dumps(card, ensure_ascii=False)
         assert card_message_wire_size(json.dumps(card, ensure_ascii=False)) < 30 * 1024
 
 

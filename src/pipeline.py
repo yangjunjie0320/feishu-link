@@ -46,7 +46,7 @@ from .summary_support import (
     canonical_summary_url,
     is_summary_video_url,
     summary_key,
-    summary_provenance_footer,
+    summary_model_footnote,
     summary_url_for_metadata,
     supports_summary,
     supports_video_summary,
@@ -787,10 +787,10 @@ class Pipeline:
                 return
 
             bibigpt_url = share_page_url(self._settings.bibigpt_base_url, url, result.content_id)
-            footnote, details = (
-                summary_provenance_footer(result.provenance)
+            footnote = (
+                summary_model_footnote(result.provenance)
                 if result.provenance is not None
-                else ("", None)
+                else ""
             )
             try:
                 card_json = build_markdown_card(
@@ -802,7 +802,6 @@ class Pipeline:
                     sectioned=True,
                     extra_links=[("BibiGPT 页面", bibigpt_url)],
                     footnote=footnote,
-                    details=details,
                 )
                 card_sent = await self._sender.send(card_json, event.chat_id, event.message_id)
                 if not card_sent:

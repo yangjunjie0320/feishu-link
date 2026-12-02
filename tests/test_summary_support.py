@@ -5,7 +5,7 @@ from src.parsers.base import LinkMetadata, MediaType
 from src.summary_support import (
     canonical_summary_url,
     is_summary_video_url,
-    summary_provenance_footer,
+    summary_model_footnote,
     summary_url_for_metadata,
     supports_video_summary,
 )
@@ -265,32 +265,10 @@ def _provenance(**overrides: object) -> SummaryProvenance:
     return SummaryProvenance(**values)  # type: ignore[arg-type]
 
 
-def test_provenance_footer_for_a_fresh_builtin_prompt_summary() -> None:
-    footnote, (title, body) = summary_provenance_footer(_provenance())
-
-    assert footnote == "模型 google/gemini-4-neon · 新生成"
-    assert title == "提示词"
-    assert body == (
-        "BibiGPT 内置提示词，平台未公开原文。\n\n**传入参数**\n- 输出语言：中文\n- 详细程度：1500"
-    )
+def test_model_footnote_is_just_the_requested_model() -> None:
+    assert summary_model_footnote(_provenance()) == "google/gemini-4-neon"
+    assert summary_model_footnote(_provenance(reused=True)) == "google/gemini-4-neon"
 
 
-def test_provenance_footer_marks_reuse_and_the_default_model() -> None:
-    footnote, _ = summary_provenance_footer(_provenance(requested_model="", reused=True))
-
-    assert footnote == "模型 BibiGPT 默认 · 复用已有结果，生成时的模型和提示词可能不同"
-
-
-def test_provenance_footer_shows_the_custom_prompt_as_sent() -> None:
-    prompt = "只列三个要点\n\n输出要求:\n- 中文"
-
-    _, (_, body) = summary_provenance_footer(_provenance(prompt=prompt))
-
-    assert body.startswith("只列三个要点\n\n输出要求:\n- 中文\n\n**传入参数**")
-    assert "内置提示词" not in body
-
-
-def test_provenance_footer_truncates_an_oversized_prompt() -> None:
-    _, (_, body) = summary_provenance_footer(_provenance(prompt="字" * 9000, parameters=()))
-
-    assert body == "字" * 4000 + "\n（提示词过长，已截断）"
+def test_model_footnote_names_the_platform_default_when_unset() -> None:
+    assert summary_model_footnote(_provenance(requested_model="  ")) == "BibiGPT 默认"

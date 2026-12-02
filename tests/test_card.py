@@ -905,38 +905,33 @@ def test_bilibili_summary_button_preserves_selected_part_omitted_by_page_metadat
     }
 
 
-def test_markdown_card_puts_footnote_and_details_after_the_links() -> None:
+def test_markdown_card_puts_the_footnote_last() -> None:
     card = json.loads(
         build_markdown_card(
             "BibiGPT 总结",
             "- 内容",
             source_url="https://youtu.be/abc123",
             extra_links=[("BibiGPT 页面", "https://aitodo.co/content/content-123")],
-            footnote="模型 google/gemini-4-neon · 新生成",
-            details=("提示词", "BibiGPT 内置提示词，平台未公开原文。"),
+            footnote="google/gemini-4-neon",
         )
     )
 
-    body, links, footnote, panel = card["body"]["elements"]
+    body, links, footnote = card["body"]["elements"]
     assert body["content"] == "- 内容"
     assert links["content"].startswith("[打开视频]")
     assert footnote == {
         "tag": "markdown",
-        "content": "<font color='grey'>模型 google/gemini-4-neon · 新生成</font>",
+        "content": "<font color='grey'>google/gemini-4-neon</font>",
     }
-    assert panel["tag"] == "collapsible_panel"
-    assert panel["expanded"] is False
-    assert panel["header"]["title"]["content"] == "**提示词**"
-    assert panel["elements"][0]["content"] == "BibiGPT 内置提示词，平台未公开原文。"
 
 
-def test_markdown_card_without_footnote_or_details_is_unchanged() -> None:
+def test_markdown_card_without_footnote_is_unchanged() -> None:
     kwargs = {"source_url": "https://youtu.be/abc123", "collapsed": True, "sectioned": True}
 
     plain = build_markdown_card("评论区分析", "- 内容", **kwargs)
 
-    assert build_markdown_card("评论区分析", "- 内容", footnote="", details=None, **kwargs) == plain
-    assert build_markdown_card("评论区分析", "- 内容", details=("提示词", "  "), **kwargs) == plain
+    assert build_markdown_card("评论区分析", "- 内容", footnote="", **kwargs) == plain
+    assert build_markdown_card("评论区分析", "- 内容", footnote="  ", **kwargs) == plain
     assert "grey" not in plain
 
 
