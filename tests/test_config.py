@@ -84,7 +84,7 @@ def test_bibigpt_defaults() -> None:
     settings = Settings()
 
     assert settings.bibigpt_base_url == "https://aitodo.co/zh"
-    assert settings.bibigpt_model == "openai/gpt-5.5"
+    assert settings.bibigpt_model == "google/gemini-4-neon"
     assert settings.bibigpt_summary_cache_ttl_seconds == 1800
     assert settings.bibigpt_failure_cooldown_seconds == 300
     assert settings.bibigpt_web_queue_enabled is True

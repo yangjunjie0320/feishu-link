@@ -129,9 +129,10 @@ platform_cookie_files: {}
 bibigpt_access_mode: "web"
 bibigpt_base_url: "https://aitodo.co/zh"
 # Model ID passed to BibiGPT's promptConfig.model field. Empty string uses BibiGPT's default.
-# Available options include: openai/gpt-5.5, anthropic/claude-sonnet-4-6, gemini-3.5-flash,
-# deepseek-v4-pro, and others visible in the aitodo.co settings page model selector.
-bibigpt_model: "openai/gpt-5.5"
+# Use the IDs from the aitodo.co model selector, e.g. google/gemini-4-neon, openai/gpt-5.5,
+# anthropic/claude-sonnet-5.5, deepseek/deepseek-v4-pro. BibiGPT does not report which model
+# actually ran; the summary card shows this requested value.
+bibigpt_model: "google/gemini-4-neon"
 bibigpt_timeout: 120.0
 bibigpt_browser_profile_dir: "browser-data/bibigpt"
 bibigpt_browser_headless: true

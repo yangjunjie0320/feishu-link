@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     # BibiGPT integration
     bibigpt_access_mode: str = "web"
     bibigpt_base_url: str = "https://aitodo.co/zh"
-    bibigpt_model: str = "openai/gpt-5.5"
+    bibigpt_model: str = "google/gemini-4-neon"
     bibigpt_timeout: float = 120.0
     bibigpt_browser_profile_dir: str = "browser-data/bibigpt"
     bibigpt_browser_headless: bool = True
