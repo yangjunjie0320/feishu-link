@@ -39,6 +39,11 @@ class Settings(BaseSettings):
     bibigpt_browser_profile_dir: str = "browser-data/bibigpt"
     bibigpt_browser_headless: bool = True
     bibigpt_browser_timeout: float = 120.0
+    # BibiGPT builds the timeline chapter summary on request; long videos often
+    # need more than bibigpt_browser_timeout. One retry after a timeout picks up
+    # a result the server finished in the background. 0 disables the retry.
+    bibigpt_chapter_timeout: float = Field(default=240.0, gt=0)
+    bibigpt_chapter_retry_delay_seconds: float = Field(default=15.0, ge=0)
     bibigpt_default_prompt: str = ""
     bibigpt_cookie_writeback: bool = True
     # In-process reuse of default-prompt summaries and back-off after failures,

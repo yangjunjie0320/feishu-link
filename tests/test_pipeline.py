@@ -1090,3 +1090,12 @@ async def test_summary_with_custom_prompt_skips_cache() -> None:
 
     pipeline._bibi_client.summarize_cached.assert_not_called()
     pipeline._bibi_client.summarize.assert_awaited_once()
+
+
+def test_chapter_unavailable_message_names_a_timeout() -> None:
+    from src.pipeline import _chapter_unavailable_message
+
+    assert "生成超时" in _chapter_unavailable_message("BibiGPT chapter summary request timed out.")
+    assert _chapter_unavailable_message("BibiGPT has no timeline chapter summary") == (
+        "BibiGPT 字幕总结暂不可用: 没有获取到章节总结。"
+    )

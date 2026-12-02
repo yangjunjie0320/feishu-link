@@ -87,6 +87,12 @@ def _card_failure_description(reason: str) -> str:
     return messages.get(reason, "暂时无法读取内容，可通过原链接查看")
 
 
+def _chapter_unavailable_message(reason: str) -> str:
+    if "timed out" in reason:
+        return "BibiGPT 字幕总结暂不可用: 章节总结生成超时，可稍后在 BibiGPT 页面查看。"
+    return "BibiGPT 字幕总结暂不可用: 没有获取到章节总结。"
+
+
 def _remember(cache: OrderedDict[str, Any], key: str, value: Any) -> None:
     cache[key] = value
     cache.move_to_end(key)
@@ -1017,7 +1023,7 @@ class Pipeline:
         )
         if not sections:
             await self._text_sender.send(
-                "BibiGPT 字幕总结暂不可用: 没有获取到章节总结。",
+                _chapter_unavailable_message(chapter_result.reason),
                 event.chat_id,
                 event.message_id,
             )

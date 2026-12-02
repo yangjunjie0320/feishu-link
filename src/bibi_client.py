@@ -596,12 +596,25 @@ class BibiClient:
             )
 
         try:
-            if self._settings.bibigpt_access_mode == "browser":
-                data = await self._fetch_chapter_summary_browser(content_id)
-            else:
-                if self._cookie_error:
-                    raise AuthenticationError(0, self._cookie_error)
-                data = await self._fetch_chapter_summary_web(content_id)
+            try:
+                data = await self._fetch_chapter_summary(
+                    content_id, self._settings.bibigpt_chapter_timeout
+                )
+            except (BibiTimeoutError, httpx.TimeoutException):
+                delay = self._settings.bibigpt_chapter_retry_delay_seconds
+                if delay <= 0:
+                    raise
+                # The server keeps generating after we give up; a later lookup
+                # usually returns the finished result immediately.
+                logger.info(
+                    "BibiGPT chapter summary timed out, retrying once in %gs (content_id=%s)",
+                    delay,
+                    content_id,
+                )
+                await asyncio.sleep(delay)
+                data = await self._fetch_chapter_summary(
+                    content_id, self._settings.bibigpt_browser_timeout
+                )
         except Exception as exc:
             reason = _chapter_summary_fetch_error_reason(exc)
             logger.warning(
@@ -653,13 +666,23 @@ class BibiClient:
         )
         return result
 
+    async def _fetch_chapter_summary(
+        self, content_id: str, timeout: float
+    ) -> dict[str, Any] | None:
+        if self._settings.bibigpt_access_mode == "browser":
+            return await self._fetch_chapter_summary_browser(content_id, timeout)
+        if self._cookie_error:
+            raise AuthenticationError(0, self._cookie_error)
+        return await self._fetch_chapter_summary_web(content_id, timeout)
+
     async def _fetch_chapter_summary_web(
         self,
         content_id: str,
+        timeout: float | None = None,
     ) -> dict[str, Any] | None:
         payload = _chapter_summary_payload(content_id)
         url = f"{self._routes.api_base_url}/api/trpc/video.chapterSummary"
-        async with httpx.AsyncClient(timeout=self._settings.bibigpt_timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout or self._settings.bibigpt_timeout) as client:
             response = await client.get(
                 url,
                 params={"input": _encode_trpc_input(payload)},
@@ -671,13 +694,17 @@ class BibiClient:
     async def _fetch_chapter_summary_browser(
         self,
         content_id: str,
+        timeout: float | None = None,
     ) -> dict[str, Any] | None:
         url = _trpc_query_url(
             self._routes.api_base_url,
             "video.chapterSummary",
             _chapter_summary_payload(content_id),
         )
-        raw_data = await self._browser_fetch_json(url, None, method="GET")
+        if timeout is None:
+            raw_data = await self._browser_fetch_json(url, None, method="GET")
+        else:
+            raw_data = await self._browser_fetch_json(url, None, method="GET", timeout=timeout)
         return _extract_optional_trpc_data(raw_data)
 
     async def _summarize_browser(
@@ -860,14 +887,21 @@ class BibiClient:
         body: dict[str, Any] | None,
         *,
         method: str = "POST",
+        timeout: float | None = None,
     ) -> Any:
-        timeout = self._settings.bibigpt_browser_timeout
+        if timeout is None:
+            timeout = self._settings.bibigpt_browser_timeout
+            request_timeout: dict[str, float] = {}
+        else:
+            request_timeout = {"timeout": timeout}
         try:
             # Include the profile lock and navigation in the request budget.
             # On expiry the context still gets to close before TimeoutError
             # leaves this scope; external cancellation keeps propagating.
             async with asyncio.timeout(timeout), self._browser_page() as page:
-                return await self._browser_request_json(page, url, body, method=method)
+                return await self._browser_request_json(
+                    page, url, body, method=method, **request_timeout
+                )
         except TimeoutError as exc:
             raise BibiTimeoutError(
                 0, f"BibiGPT browser request timed out after {timeout:g} seconds."
@@ -968,8 +1002,10 @@ class BibiClient:
         body: dict[str, Any] | None,
         *,
         method: str = "POST",
+        timeout: float | None = None,
     ) -> Any:
-        timeout = self._settings.bibigpt_browser_timeout
+        if timeout is None:
+            timeout = self._settings.bibigpt_browser_timeout
         try:
             # Playwright does not impose its action timeout on page.evaluate.
             # The browser aborts fetch/body consumption; Python also bounds a
@@ -1185,7 +1221,7 @@ def _chapter_summary_payload(content_id: str) -> dict[str, Any]:
 def _chapter_summary_fetch_error_reason(exc: Exception) -> str:
     if isinstance(exc, AuthenticationError):
         return "BibiGPT authentication failed."
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, (httpx.TimeoutException, BibiTimeoutError)):
         return "BibiGPT chapter summary request timed out."
     if isinstance(exc, BibiAPIError):
         return _chapter_summary_api_error_reason(exc)

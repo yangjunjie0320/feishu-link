@@ -986,9 +986,10 @@ async def test_fetch_chapter_summary_browser_uses_profile_request(
         body: dict[str, Any] | None,
         *,
         method: str = "POST",
+        timeout: float | None = None,
     ) -> Any:
         del self
-        captured.update(url=url, body=body, method=method)
+        captured.update(url=url, body=body, method=method, timeout=timeout)
         return _trpc_json(
             {
                 "chapterSummary": "浏览器总述",
@@ -1018,6 +1019,7 @@ async def test_fetch_chapter_summary_browser_uses_profile_request(
     assert url.path == "/api/trpc/video.chapterSummary"
     assert captured["method"] == "GET"
     assert captured["body"] is None
+    assert captured["timeout"] == 240.0
     assert request_input == {
         "json": {
             "contentId": "content-123",
@@ -1190,3 +1192,83 @@ def test_note_provenance_matches_the_note_prompt_config(tmp_path) -> None:
     assert provenance.prompt == sent["customPrompt"]
     assert "图文" in provenance.prompt
     assert dict(provenance.parameters)["时间戳"] == "关"
+
+
+def _chapter_browser_settings(tmp_path, **extra: Any) -> Settings:
+    return Settings(
+        bibigpt_base_url="https://aitodo.co/zh",
+        bibigpt_access_mode="browser",
+        cookie_file="",
+        bibigpt_browser_profile_dir=str(tmp_path / "profile"),
+        **{"bibigpt_chapter_retry_delay_seconds": 0.001, **extra},
+    )
+
+
+def _scripted_chapter_fetch(monkeypatch, script: list[Any]) -> list[float | None]:
+    timeouts: list[float | None] = []
+
+    async def fake_browser_fetch(self, url, body, *, method="POST", timeout=None):
+        timeouts.append(timeout)
+        step = script[len(timeouts) - 1]
+        if isinstance(step, BaseException):
+            raise step
+        return _trpc_json(step)
+
+    monkeypatch.setattr(BibiClient, "_browser_fetch_json", fake_browser_fetch)
+    return timeouts
+
+
+_ONE_CHAPTER = {
+    "chapterSummary": "总述",
+    "chapters": [{"start": 0, "end": 30, "title": "章节", "summary": "摘要"}],
+}
+
+
+async def test_chapter_summary_retries_once_after_a_timeout(tmp_path, monkeypatch) -> None:
+    timeouts = _scripted_chapter_fetch(
+        monkeypatch, [BibiTimeoutError(0, "timed out"), _ONE_CHAPTER]
+    )
+
+    result = await BibiClient(_chapter_browser_settings(tmp_path)).fetch_chapter_summary(
+        _summary_result()
+    )
+
+    assert result.status == "available"
+    assert timeouts == [240.0, 120.0]
+
+
+async def test_chapter_summary_timeout_twice_is_reported_as_a_timeout(
+    tmp_path, monkeypatch
+) -> None:
+    timeouts = _scripted_chapter_fetch(
+        monkeypatch, [BibiTimeoutError(0, "timed out"), BibiTimeoutError(0, "timed out")]
+    )
+
+    result = await BibiClient(_chapter_browser_settings(tmp_path)).fetch_chapter_summary(
+        _summary_result()
+    )
+
+    assert result.status == "error"
+    assert result.reason == "BibiGPT chapter summary request timed out."
+    assert len(timeouts) == 2
+
+
+async def test_chapter_summary_does_not_retry_server_errors(tmp_path, monkeypatch) -> None:
+    timeouts = _scripted_chapter_fetch(monkeypatch, [BibiAPIError(500, "boom")])
+
+    result = await BibiClient(_chapter_browser_settings(tmp_path)).fetch_chapter_summary(
+        _summary_result()
+    )
+
+    assert result.status == "error"
+    assert len(timeouts) == 1
+
+
+async def test_chapter_summary_retry_can_be_disabled(tmp_path, monkeypatch) -> None:
+    timeouts = _scripted_chapter_fetch(monkeypatch, [BibiTimeoutError(0, "timed out")])
+    settings = _chapter_browser_settings(tmp_path, bibigpt_chapter_retry_delay_seconds=0)
+
+    result = await BibiClient(settings).fetch_chapter_summary(_summary_result())
+
+    assert result.reason == "BibiGPT chapter summary request timed out."
+    assert len(timeouts) == 1
