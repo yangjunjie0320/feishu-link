@@ -368,7 +368,7 @@ async def test_prepare_video_copies_card_and_supplies_download_fields(
 
 
 @pytest.mark.parametrize("url", [
-    "https://instagram.com/author/", "https://x.com/author", "https://youtube.com/@author",
+    "https://instagram.com/author/", "https://x.com/author", "https://www.tiktok.com/@author",
 ])
 async def test_profiles_are_unsupported_content_links(dispatcher: Dispatcher, url: str) -> None:
     assert (await dispatcher.parse_card(url)).status == CardStatus.UNSUPPORTED

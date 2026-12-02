@@ -92,7 +92,10 @@ def merge_metadata(target: LinkMetadata, source: LinkMetadata) -> None:
         )
         if incoming and (not existing or link_only):
             setattr(target, field, getattr(source, field))
-    for field in ("duration_seconds", "view_count", "like_count", "comment_count", "repost_count"):
+    for field in (
+        "duration_seconds", "view_count", "like_count", "comment_count", "repost_count",
+        "follower_count",
+    ):
         if getattr(target, field) is None and getattr(source, field) is not None:
             setattr(target, field, getattr(source, field))
     if target.platform == "web" and source.platform != "web":

@@ -54,6 +54,8 @@ class LinkMetadata:
     like_count: int | None = None
     comment_count: int | None = None
     repost_count: int | None = None
+    # Subscribers or fans of an account page; None for single pieces of content.
+    follower_count: int | None = None
     download_candidates: list[DownloadCandidate] = field(default_factory=list)
     requires_auth: bool = False
     parse_warnings: list[str] = field(default_factory=list)
@@ -64,6 +66,9 @@ class LinkMetadata:
     content_verified: bool = False
     # Preserve the access mode that succeeded during media extraction for the download itself.
     download_uses_cookies: bool = True
+    # "content" for one video or post; "profile" and "post" come from
+    # parsers.profile_page and never offer video, summary or comment actions.
+    page_kind: str = "content"
 
 
 @dataclass

@@ -26,6 +26,12 @@ from .parsers.fallback import FallbackParser
 from .parsers.instagram_media_info import InstagramMediaInfoParser
 from .parsers.lightweight_oembed import LightweightOEmbedParser
 from .parsers.og_meta import OGMetaParser
+from .parsers.profile_page import (
+    ProfilePageParser,
+    page_canonical_url,
+    page_kind,
+    page_site_name,
+)
 from .parsers.x_graphql import XGraphQLParser
 from .parsers.x_oembed import XOEmbedParser
 from .parsers.youtube import YouTubeParser, extract_video_id, is_youtube_url
@@ -60,6 +66,7 @@ class Dispatcher:
         self._x_graphql = XGraphQLParser(client, settings)
         self._x_oembed = XOEmbedParser(client)
         self._og = OGMetaParser(client, settings)
+        self._profile = ProfilePageParser(client, settings)
         self._fallback = FallbackParser(client, settings)
         self._oembed = LightweightOEmbedParser(client)
         self._card_cache = CardMetadataCache(
@@ -94,6 +101,9 @@ class Dispatcher:
         meta = initial.metadata
         if initial.status == CardStatus.UNSUPPORTED:
             return initial
+        # Account pages and non-video posts have one light source; the video
+        # fallbacks below (browser, metrics) would only time out on them.
+        single_content = meta.page_kind == "content"
         sources: list[str] = []
         attempted: set[str] = set()
         failure_reason = ""
@@ -154,7 +164,8 @@ class Dispatcher:
                         if card_result(meta).status == CardStatus.COMPLETE:
                             break
                     if (
-                        card_result(meta).status != CardStatus.COMPLETE
+                        single_content
+                        and card_result(meta).status != CardStatus.COMPLETE
                         and platform != "bilibili"
                         and await self._wait_for_platform(platform, deadline)
                     ):
@@ -177,7 +188,7 @@ class Dispatcher:
                         except Exception as exc:
                             failure_reason = _card_failure_reason(exc, failure_reason)
                             logger.exception("card browser error: url=%s", url)
-                    if card_result(meta).has_content:
+                    if single_content and card_result(meta).has_content:
                         await self._enrich_card_metrics(
                             meta, sources, attempted, recovery, deadline,
                         )
@@ -306,6 +317,8 @@ class Dispatcher:
 
     def _card_sources(self, url: str, platform: str) -> list[tuple[str, _CardRead, bool]]:
         sources: list[tuple[str, _CardRead, bool]] = []
+        if page_kind(url, platform) != "content":
+            return [("profile_page", self._profile.parse, False)]
         if platform == "youtube":
             if self._settings.youtube_api_key:
                 sources.append(("youtube_api", self._youtube.parse_api, False))
@@ -502,6 +515,13 @@ def initial_card_result(url: str) -> CardParseResult:
 
 
 def _initial_card_metadata(url: str, platform: str) -> LinkMetadata:
+    kind = page_kind(url, platform)
+    if kind != "content":
+        return LinkMetadata(
+            source_url=url, platform=platform, canonical_url=page_canonical_url(url, platform),
+            site_name=page_site_name(platform, kind), media_type=MediaType.ARTICLE,
+            page_kind=kind,
+        )
     path = urlparse(url).path
     video = platform in {"youtube", "bilibili"} or any(
         f"/{kind}/" in path for kind in ("video", "reel", "reels", "tv")
@@ -523,6 +543,8 @@ def _initial_card_metadata(url: str, platform: str) -> LinkMetadata:
 
 
 def _supported_card_url(url: str, platform: str) -> bool:
+    if page_kind(url, platform) != "content":
+        return True
     parsed = urlparse(url)
     path = parsed.path
     if platform == "xiaohongshu":

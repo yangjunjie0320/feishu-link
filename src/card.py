@@ -69,6 +69,9 @@ def _fmt_count(value: int) -> str:
 
 def _format_stats(meta: LinkMetadata) -> str:
     parts: list[str] = []
+    if meta.follower_count is not None:
+        label = "订阅" if meta.platform == "youtube" else "粉丝"
+        parts.append(f"{label} {_fmt_count(meta.follower_count)}")
     if meta.view_count is not None:
         parts.append(f"播放 {_fmt_count(meta.view_count)}")
     if meta.like_count is not None:
@@ -614,6 +617,8 @@ def _action_url(meta: LinkMetadata) -> str:
 
 
 def _supports_comment_analysis_action(meta: LinkMetadata) -> bool:
+    if meta.page_kind != "content":
+        return False
     platform = meta.platform.strip().lower()
     if platform == "douyin":
         return False
@@ -629,6 +634,8 @@ def _supports_comment_analysis_action(meta: LinkMetadata) -> bool:
 
 
 def _description_should_be_primary(meta: LinkMetadata, description_block: str) -> bool:
+    if meta.page_kind == "profile":
+        return False  # the account name leads; the bio follows as description
     return bool(
         description_block
         and meta.platform not in {"douyin", "xiaohongshu"}
