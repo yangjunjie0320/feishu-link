@@ -241,20 +241,24 @@ class CardSender:
                     await asyncio.sleep(min(2**index, 9))
 
     async def _reply(
-        self, card_json: str, message_id: str, *, send_uuid: str | None = None
+        self,
+        card_json: str,
+        message_id: str,
+        *,
+        send_uuid: str | None = None,
+        in_thread: bool = False,
     ) -> None:
-        request = (
-            ReplyMessageRequest.builder()
-            .message_id(message_id)
-            .request_body(
-                ReplyMessageRequestBody.builder()
-                .msg_type("interactive")
-                .content(card_json)
-                .uuid(send_uuid or str(uuid4()))
-                .build()
-            )
-            .build()
+        body = (
+            ReplyMessageRequestBody.builder()
+            .msg_type("interactive")
+            .content(card_json)
+            .uuid(send_uuid or str(uuid4()))
         )
+        if in_thread:
+            body = body.reply_in_thread(True)
+        request = ReplyMessageRequest.builder().message_id(message_id).request_body(
+            body.build()
+        ).build()
         response = await call_feishu_async(
             self._client,
             "message",
@@ -276,11 +280,18 @@ class CardSender:
         """Send an interactive card to an arbitrary chat, with the same retry
         policy as send(). Used by flows that target a specific chat regardless
         of mode (e.g. the daily report)."""
+        return await self.send_to_chat_returning_id(card_json, chat_id) is not None
 
+    async def send_to_chat_returning_id(self, card_json: str, chat_id: str) -> str | None:
+        """Like send_to_chat, but return the new message_id so later cards can
+        reply to it. None means the send failed; "" means Feishu accepted the
+        card without reporting an id."""
         send_uuid = str(uuid4())
+        message_id = ""
 
         async def _attempt() -> None:
-            await self._create_to_chat(card_json, chat_id, send_uuid=send_uuid)
+            nonlocal message_id
+            message_id = await self._create_to_chat(card_json, chat_id, send_uuid=send_uuid)
 
         try:
             await self._send_with_retries(_attempt)
@@ -290,12 +301,31 @@ class CardSender:
                 chat_id,
                 str(e) or type(e).__name__,
             )
+            return None
+        return message_id
+
+    async def reply_in_thread(self, card_json: str, message_id: str) -> bool:
+        """Reply with a card inside the thread rooted at message_id, regardless
+        of mode, so a burst of cards folds under one message."""
+        send_uuid = str(uuid4())
+
+        async def _attempt() -> None:
+            await self._reply(card_json, message_id, send_uuid=send_uuid, in_thread=True)
+
+        try:
+            await self._send_with_retries(_attempt)
+        except Exception as e:
+            logger.critical(
+                "card thread reply exhausted all retries: message_id=%s error=%s",
+                message_id,
+                str(e) or type(e).__name__,
+            )
             return False
         return True
 
     async def _create_to_chat(
         self, card_json: str, chat_id: str, *, send_uuid: str | None = None
-    ) -> None:
+    ) -> str:
         request = (
             CreateMessageRequest.builder()
             .receive_id_type("chat_id")
@@ -317,7 +347,9 @@ class CardSender:
             timeout=self._settings.card_send_attempt_timeout,
         )
         self._check_response(response, "create")
-        logger.info("card sent to chat: chat_id=%s", chat_id)
+        message_id = str(getattr(response.data, "message_id", None) or "")
+        logger.info("card sent to chat: chat_id=%s message_id=%s", chat_id, message_id)
+        return message_id
 
     @staticmethod
     def _check_response(response: Any, operation: str) -> None:

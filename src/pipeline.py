@@ -378,9 +378,16 @@ class Pipeline:
             logger.info(
                 "card outcome: url=%s platform=%s quality=%s has_content=%s cover=%s "
                 "sent=%s elapsed=%.2fs sources=%s reason=%s message_id=%s",
-                url, meta.platform, result.status, result.has_content,
-                "uploaded" if img_key else "absent", card_sent, time.monotonic() - started,
-                ",".join(result.sources), result.reason or "none", event.message_id,
+                url,
+                meta.platform,
+                result.status,
+                result.has_content,
+                "uploaded" if img_key else "absent",
+                card_sent,
+                time.monotonic() - started,
+                ",".join(result.sources),
+                result.reason or "none",
+                event.message_id,
             )
             if not card_sent:
                 logger.error(
@@ -415,13 +422,9 @@ class Pipeline:
                 )
                 _remember(self._msg_archive_url, event.message_id, archive_url)
                 _remember(self._source_archive_url, meta.source_url, archive_url)
-                _remember(
-                    self._source_archive_url, canonical_summary_url(archive_url), archive_url
-                )
+                _remember(self._source_archive_url, canonical_summary_url(archive_url), archive_url)
                 if supports_summary(meta):
-                    _remember(
-                        self._source_archive_url, summary_url_for_metadata(meta), archive_url
-                    )
+                    _remember(self._source_archive_url, summary_url_for_metadata(meta), archive_url)
 
         domain = detect_platform(url)
 
@@ -429,13 +432,16 @@ class Pipeline:
             if manual_download:
                 await self._text_sender.send(
                     "小红书暂不支持下载，请使用卡片上的总结笔记按钮。",
-                    event.chat_id, event.message_id,
+                    event.chat_id,
+                    event.message_id,
                 )
             return
 
         if manual_download and domain == "douyin":
             await self._text_sender.send(
-                "抖音暂不支持视频下载。", event.chat_id, event.message_id,
+                "抖音暂不支持视频下载。",
+                event.chat_id,
+                event.message_id,
             )
             return
 
@@ -444,7 +450,11 @@ class Pipeline:
                 return
             skip_reason = ""
             if result.status == CardStatus.UNSUPPORTED or result.reason in {
-                "auth", "challenge", "rate_limit", "deleted", "geo",
+                "auth",
+                "challenge",
+                "rate_limit",
+                "deleted",
+                "geo",
             }:
                 skip_reason = _card_failure_description(result.reason)
             elif meta.media_type == MediaType.ARTICLE:
@@ -452,17 +462,24 @@ class Pipeline:
             if skip_reason:
                 logger.info(
                     "skip video append: url=%s message_id=%s reason=%s stage=card",
-                    url, event.message_id, skip_reason,
+                    url,
+                    event.message_id,
+                    skip_reason,
                 )
                 if manual_download:
                     await self._text_sender.send(
                         _download_failure_message(url, skip_reason),
-                        event.chat_id, event.message_id,
+                        event.chat_id,
+                        event.message_id,
                     )
                 return
             logger.info(
                 "preparing video after card metadata failure: url=%s platform=%s reason=%s "
-                "message_id=%s", url, domain, result.reason or "unavailable", event.message_id,
+                "message_id=%s",
+                url,
+                domain,
+                result.reason or "unavailable",
+                event.message_id,
             )
 
         if manual_download:
@@ -484,13 +501,36 @@ class Pipeline:
         elif domain != "douyin":
             await self._try_send_video(meta, event, img_key)
 
+    async def prepare_link_card(self, url: str) -> tuple[LinkMetadata, str, bool]:
+        """Parse, translate and build the standard card for url without sending
+        it, archiving it or downloading media. Returns (metadata, card JSON,
+        has_content). Used by flows that push cards on their own schedule."""
+        started = time.monotonic()
+        result, img_key = await self._prepare_card(url, started)
+        meta = result.metadata
+        if result.has_content and supports_summary(meta):
+            # Lets the card's summary button resolve this video like a pasted link.
+            self._remember_summary_target(url, meta)
+        logger.info(
+            "link card prepared: url=%s platform=%s quality=%s has_content=%s cover=%s "
+            "elapsed=%.2fs reason=%s",
+            url,
+            meta.platform,
+            result.status,
+            result.has_content,
+            "uploaded" if img_key else "absent",
+            time.monotonic() - started,
+            result.reason or "none",
+        )
+        return meta, build_card(meta, img_key), result.has_content
+
     async def _prepare_card(self, url: str, started: float) -> tuple[CardParseResult, str | None]:
         result = initial_card_result(url)
         deadline = started + self._settings.card_prepare_timeout
         try:
-            async with asyncio.timeout(min(
-                self._settings.card_parse_timeout + 3, max(0.01, deadline - time.monotonic())
-            )):
+            async with asyncio.timeout(
+                min(self._settings.card_parse_timeout + 3, max(0.01, deadline - time.monotonic()))
+            ):
                 result = await self._dispatcher.parse_card(url)
         except TimeoutError:
             result.reason = "timeout"
@@ -514,8 +554,11 @@ class Pipeline:
             try:
                 await self._translator.translate_metadata(meta)
             except Exception as exc:
-                logger.warning("card translation failed: platform=%s error=%s", meta.platform,
-                               type(exc).__name__)
+                logger.warning(
+                    "card translation failed: platform=%s error=%s",
+                    meta.platform,
+                    type(exc).__name__,
+                )
 
         async def cover() -> str | None:
             if not meta.cover_url and not meta.cover_candidates:
@@ -523,18 +566,22 @@ class Pipeline:
             parsed = urlsplit(meta.canonical_url or url)
             headers = {"Referer": f"{parsed.scheme}://{parsed.netloc}/"}
             return await upload_cover(
-                meta.cover_url, self._lark_client, self._http,
-                candidates=meta.cover_candidates, headers=headers,
-                timeout=min(self._settings.card_enrichment_timeout,
-                            max(0.01, deadline - time.monotonic())),
+                meta.cover_url,
+                self._lark_client,
+                self._http,
+                candidates=meta.cover_candidates,
+                headers=headers,
+                timeout=min(
+                    self._settings.card_enrichment_timeout, max(0.01, deadline - time.monotonic())
+                ),
             )
 
         translation_task = asyncio.create_task(translate())
         cover_task = asyncio.create_task(cover())
         try:
-            async with asyncio.timeout(min(
-                self._settings.card_enrichment_timeout, max(0.01, deadline - time.monotonic())
-            )):
+            async with asyncio.timeout(
+                min(self._settings.card_enrichment_timeout, max(0.01, deadline - time.monotonic()))
+            ):
                 await asyncio.gather(translation_task, cover_task, return_exceptions=True)
         except TimeoutError:
             logger.warning("card enrichment timed out: platform=%s", meta.platform)
@@ -559,8 +606,12 @@ class Pipeline:
                 meta.parse_warnings = ["原内容图片暂未获取，可通过原链接查看"]
         elif result.status == CardStatus.PARTIAL and not meta.parse_warnings:
             meta.parse_warnings.append("内容暂未完整获取，已保留可读取的部分")
-        logger.info("card prepared: platform=%s quality=%s elapsed=%.2fs",
-                    meta.platform, result.status, time.monotonic() - started)
+        logger.info(
+            "card prepared: platform=%s quality=%s elapsed=%.2fs",
+            meta.platform,
+            result.status,
+            time.monotonic() - started,
+        )
         return result, img_key
 
     async def _try_send_video(
@@ -613,8 +664,11 @@ class Pipeline:
                 and meta.platform != "douyin"
                 and meta.media_type in (MediaType.VIDEO, MediaType.UNKNOWN)
                 and (not meta.download_candidates or meta.duration_seconds is None)
-                and not (enforce_duration_limit and meta.duration_seconds is not None
-                         and meta.duration_seconds > self._settings.max_video_duration_seconds)
+                and not (
+                    enforce_duration_limit
+                    and meta.duration_seconds is not None
+                    and meta.duration_seconds > self._settings.max_video_duration_seconds
+                )
             ):
                 meta = await self._dispatcher.prepare_video(meta)
             video = await download_video(
@@ -739,7 +793,10 @@ class Pipeline:
                 url = await self._resolve_summary_target(source_url)
                 logger.info(
                     "summary target resolved: platform=%s source=%s target=%s message_id=%s",
-                    detect_platform(url), source_url, url, event.message_id,
+                    detect_platform(url),
+                    source_url,
+                    url,
+                    event.message_id,
                 )
                 if prompt and prompt.strip():
                     result = await self._bibi_client.summarize(url, prompt=prompt)
@@ -788,9 +845,7 @@ class Pipeline:
 
             bibigpt_url = share_page_url(self._settings.bibigpt_base_url, url, result.content_id)
             footnote = (
-                summary_model_footnote(result.provenance)
-                if result.provenance is not None
-                else ""
+                summary_model_footnote(result.provenance) if result.provenance is not None else ""
             )
             try:
                 card_json = build_markdown_card(
@@ -880,7 +935,8 @@ class Pipeline:
             raise SummaryUnavailableError("没有取得已确认的视频链接，请发送作品的完整链接。")
         if self._archive is not None:
             _remember(
-                self._source_archive_url, target,
+                self._source_archive_url,
+                target,
                 self._source_archive_url.get(source_url, meta.canonical_url or meta.source_url),
             )
         return self._remember_summary_target(source_url, meta)
@@ -1248,10 +1304,7 @@ def _summary_failure_message(exc: Exception) -> str:
                 "BibiGPT 获取字幕需要视频来源平台的登录或授权。"
                 "请在 BibiGPT 页面完成该视频的源平台授权后重试。"
             )
-        return (
-            "BibiGPT 字幕处理任务未完成，服务端已报告失败。"
-            "可在 BibiGPT 页面检查该视频并重试。"
-        )
+        return "BibiGPT 字幕处理任务未完成，服务端已报告失败。可在 BibiGPT 页面检查该视频并重试。"
 
     if isinstance(exc, SummaryCooldownError):
         wait = exc.remaining_seconds
@@ -1286,10 +1339,7 @@ def _summary_failure_message(exc: Exception) -> str:
         if status == 429:
             return "BibiGPT 总结失败: 触发接口限流, 请稍后重试。"
         if is_risk_control(exc):
-            return (
-                "BibiGPT 总结失败: 上游受到视频来源平台风控限制, "
-                "请稍后再点一次“总结视频”。"
-            )
+            return "BibiGPT 总结失败: 上游受到视频来源平台风控限制, 请稍后再点一次“总结视频”。"
         if "service returned an HTML error page" in str(exc):
             return (
                 f"BibiGPT 总结失败: 服务返回了 HTML 错误页 (HTTP {status}), "

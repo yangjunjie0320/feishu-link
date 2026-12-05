@@ -493,3 +493,44 @@ async def test_card_cold_token_uses_only_async_http_and_leaves_shared_config_unc
     assert message_route.calls.last.request.headers["Authorization"] == "Bearer test_async_token"
     assert client._config.enable_set_token is False
     assert client.im.v1.message.config.timeout == 30
+
+
+class _IdMessageService(_FakeMessageService):
+    async def acreate(self, request):
+        response = await super().acreate(request)
+        if response.success():
+            response.data = SimpleNamespace(message_id=f"om_{len(self.create_requests)}")
+        return response
+
+
+async def test_send_to_chat_returning_id_returns_new_message_id() -> None:
+    service = _IdMessageService(fail_times=1)
+    sender = _card_sender_with(service, send_retry_attempts=2)
+
+    assert await sender.send_to_chat_returning_id('{"card": 1}', "oc_target") == "om_2"
+
+
+async def test_send_to_chat_returning_id_is_none_after_retries_exhausted() -> None:
+    service = _FakeMessageService(fail_times=10)
+    sender = _card_sender_with(service, send_retry_attempts=2)
+
+    assert await sender.send_to_chat_returning_id('{"card": 1}', "oc_target") is None
+
+
+@pytest.mark.parametrize("mode", [Mode.A, Mode.B])
+async def test_reply_in_thread_replies_to_root_in_any_mode(mode: Mode) -> None:
+    service = _FakeMessageService()
+    sender = _card_sender_with(service, mode=mode, archive_chat_id="oc_archive")
+
+    assert await sender.reply_in_thread('{"card": 1}', "om_root") is True
+    request = service.create_requests[0]
+    assert request.paths["message_id"] == "om_root"
+    assert request.request_body.reply_in_thread is True
+
+
+async def test_plain_reply_is_not_a_thread_reply() -> None:
+    service = _FakeMessageService()
+    sender = _card_sender_with(service)
+
+    assert await sender.send('{"card": 1}', "oc_chat", "om_message") is True
+    assert service.create_requests[0].request_body.reply_in_thread is None

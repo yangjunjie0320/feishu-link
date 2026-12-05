@@ -1094,3 +1094,17 @@ def test_chapter_unavailable_message_names_a_timeout() -> None:
     assert _chapter_unavailable_message("BibiGPT has no timeline chapter summary") == (
         "BibiGPT 字幕总结暂不可用: 没有获取到章节总结。"
     )
+
+
+async def test_prepare_link_card_builds_without_sending_or_archiving() -> None:
+    archive = MagicMock()
+    pipeline = _prepare_card_pipeline(archive)
+
+    meta, card_json, has_content = await pipeline.prepare_link_card("https://youtu.be/abc123")
+
+    assert has_content is True
+    assert meta.translated_title == "翻译标题"
+    assert "翻译标题" in card_json
+    pipeline._sender.send.assert_not_awaited()
+    pipeline._try_send_video.assert_not_awaited()
+    archive.enqueue.assert_not_called()
