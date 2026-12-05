@@ -11,6 +11,7 @@ from src.card import (
     build_card,
     build_chapter_summary_cards,
     build_markdown_card,
+    build_panel_card,
     card_message_wire_size,
     fmt_duration,
 )
@@ -941,3 +942,21 @@ def test_markdown_card_escapes_the_footnote() -> None:
     assert card["body"]["elements"][-1]["content"] == (
         "<font color='grey'>模型 &lt;b&gt;x&lt;/b&gt; · 新生成</font>"
     )
+
+
+def test_build_panel_card_folds_even_a_single_section() -> None:
+    card = json.loads(build_panel_card("YouTube 更新 1 条", [("电车科技 · 1 条", "- line")]))
+
+    assert card["header"]["title"]["content"] == "YouTube 更新 1 条"
+    (panel,) = card["body"]["elements"]
+    assert panel["tag"] == "collapsible_panel"
+    assert panel["expanded"] is False
+    assert panel["header"]["title"]["content"] == "**电车科技 · 1 条**"
+    assert panel["elements"][0]["content"] == "- line"
+
+
+def test_build_panel_card_keeps_section_order() -> None:
+    card = json.loads(build_panel_card("t", [("B", "b"), ("A", "a")]))
+
+    titles = [p["header"]["title"]["content"] for p in card["body"]["elements"]]
+    assert titles == ["**B**", "**A**"]

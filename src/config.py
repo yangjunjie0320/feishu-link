@@ -145,6 +145,9 @@ class Settings(BaseSettings):
     # long outage never floods the chat with its back catalogue.
     youtube_watch_max_age_hours: float = Field(default=24.0, gt=0)
     youtube_watch_concurrency: int = Field(default=4, ge=1)
+    # Polls only queue; the digest goes out once per interval slot (60 = on the hour).
+    youtube_watch_digest_interval_minutes: int = Field(default=60, ge=1)
+    youtube_watch_subscriber_ttl_hours: float = Field(default=24.0, gt=0)
     youtube_watch_feed_timeout: float = Field(default=20.0, gt=0)
 
     link_allowlist: list[str] = []

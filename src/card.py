@@ -196,6 +196,31 @@ def build_notice_card(
     return json.dumps(card, ensure_ascii=False)
 
 
+def build_panel_card(
+    title: str,
+    sections: Sequence[tuple[str, str]],
+    *,
+    template: str = "blue",
+) -> str:
+    """A header plus one collapsed panel per (panel title, markdown body)
+    section, even when there is only one section."""
+    safe_title = _strip_emoji_symbols(title).strip() or "Notice"
+    card = {
+        "schema": "2.0",
+        "header": {
+            "title": {"tag": "plain_text", "content": safe_title},
+            "template": template,
+        },
+        "body": {
+            "elements": [
+                _build_section_panel(panel_title, _strip_emoji_symbols(body).strip())
+                for panel_title, body in sections
+            ]
+        },
+    }
+    return json.dumps(card, ensure_ascii=False)
+
+
 def card_message_wire_size(card_json: str) -> int:
     """Return a conservative UTF-8 size for either Feishu send mode."""
     reply_payload = {"content": card_json, "msg_type": "interactive"}

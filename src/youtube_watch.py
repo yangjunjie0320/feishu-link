@@ -1,8 +1,11 @@
-"""Poll YouTube channel RSS feeds and push new regular videos to a chat.
+"""Poll YouTube channel RSS feeds and push new videos to a chat.
 
-Each round posts one digest card listing every new video (author + title
-linking to the video), then replies with the standard video card for each one
-inside the digest's thread. See DESIGN.md (2026-12-05).
+Every poll queues new videos (Shorts included; live streams, upcoming streams
+and premieres skipped). Once per digest interval the queue goes out as one
+digest card with a collapsed panel per group, each line naming the channel,
+its subscriber count, the Beijing publish time and the original title linking
+to the video; the standard video card for each item then follows inside the
+digest's thread. See DESIGN.md (2026-12-05).
 """
 
 from __future__ import annotations
@@ -18,12 +21,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 import yaml
 
-from .card import build_notice_card, card_message_wire_size
+from .card import build_panel_card, card_message_wire_size
 from .config import Settings
 from .parsers.base import LinkMetadata
 from .sender import CardSender
@@ -33,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 _FEED_URL = "https://www.youtube.com/feeds/videos.xml"
 _WATCH_URL = "https://www.youtube.com/watch"
+_CHANNEL_URL = "https://www.youtube.com/channel/{}"
 _NS = {
     "atom": "http://www.w3.org/2005/Atom",
     "yt": "http://www.youtube.com/xml/schemas/2015",
@@ -48,14 +52,16 @@ _MAX_WIRE_BYTES = 24 * 1024
 # videoDetails (the page's own video) holds these flags; related videos carry
 # their own copies later in the page, so only this window is searched.
 _DETAILS_WINDOW = 30_000
+# The channel header's metadata row, e.g. "content":"8.03M subscribers".
+_SUBSCRIBERS_RE = re.compile(r'"content":"([\d.,]+)\s*([KMB]?) subscribers?"')
+_SUFFIX = {"": 1, "K": 1_000, "M": 1_000_000, "B": 1_000_000_000}
 
 
 @dataclass(frozen=True)
 class WatchedChannel:
     channel_id: str
     name: str
-    desk: str
-    category: str
+    group: str
 
 
 @dataclass(frozen=True)
@@ -70,12 +76,31 @@ class FeedEntry:
     def is_short(self) -> bool:
         return "/shorts/" in self.url
 
+    def to_json(self) -> dict[str, str]:
+        return {
+            "video_id": self.video_id,
+            "channel_id": self.channel_id,
+            "title": self.title,
+            "url": self.url,
+            "published": self.published.isoformat(),
+        }
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> FeedEntry:
+        return cls(
+            video_id=str(data["video_id"]),
+            channel_id=str(data["channel_id"]),
+            title=str(data.get("title") or ""),
+            url=str(data["url"]),
+            published=datetime.fromisoformat(str(data["published"])),
+        )
+
 
 @dataclass(frozen=True)
 class DigestItem:
     channel: WatchedChannel
     entry: FeedEntry
-    title: str
+    subscribers: int | None = None
 
 
 class CardPreparer(Protocol):
@@ -83,21 +108,20 @@ class CardPreparer(Protocol):
 
 
 def load_channels(path: str | Path) -> list[WatchedChannel]:
-    """Read the watch list. A channel listed under several categories keeps
-    the first one, so it is fetched and announced once."""
+    """Read the watch list. A channel listed under several groups keeps the
+    first one, so it is fetched and announced once."""
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or []
     channels: list[WatchedChannel] = []
     seen: set[str] = set()
-    for group in raw:
-        desk = str(group.get("desk") or "").strip()
-        category = str(group.get("category") or "").strip()
-        for item in group.get("channels") or []:
+    for block in raw:
+        group = str(block.get("group") or "").strip() or "未分类"
+        for item in block.get("channels") or []:
             channel_id = str(item.get("id") or "").strip()
             if not channel_id or channel_id in seen:
                 continue
             seen.add(channel_id)
             name = str(item.get("name") or channel_id).strip()
-            channels.append(WatchedChannel(channel_id, name, desk, category))
+            channels.append(WatchedChannel(channel_id, name, group))
     return channels
 
 
@@ -111,7 +135,7 @@ def parse_feed(xml_text: str) -> list[FeedEntry]:
         link = node.find("atom:link[@rel='alternate']", _NS)
         if not video_id or not published:
             continue
-        url = (link.get("href") if link is not None else "") or (f"{_WATCH_URL}?v={video_id}")
+        url = (link.get("href") if link is not None else "") or f"{_WATCH_URL}?v={video_id}"
         entries.append(
             FeedEntry(
                 video_id=video_id,
@@ -134,35 +158,102 @@ def live_flags(page: str, video_id: str) -> tuple[bool, bool] | None:
     return '"isLiveContent":true' in window, '"isUpcoming":true' in window
 
 
-class SeenStore:
-    """channel_id -> recent video ids, persisted as JSON with atomic replace."""
+def parse_subscribers(page: str) -> int | None:
+    match = _SUBSCRIBERS_RE.search(page)
+    if not match:
+        return None
+    number = float(match.group(1).replace(",", ""))
+    return round(number * _SUFFIX[match.group(2)])
+
+
+def format_count_cn(count: int) -> str:
+    """803万, 3.2万, 1.2亿, 3450."""
+    if count >= 100_000_000:
+        text = f"{count / 100_000_000:.1f}亿"
+    elif count >= 1_000_000:
+        text = f"{count / 10_000:.0f}万"
+    elif count >= 10_000:
+        text = f"{count / 10_000:.1f}万"
+    else:
+        return str(count)
+    return text.replace(".0亿", "亿").replace(".0万", "万")
+
+
+def digest_due(now: datetime, last: datetime | None, interval_minutes: int) -> bool:
+    """True once now has entered a later interval slot than the last digest.
+    Slots are aligned to the epoch, so a 60-minute interval turns over on the
+    hour (Beijing time is a whole-hour offset)."""
+    if last is None:
+        return True
+    width = interval_minutes * 60
+    return int(now.timestamp() // width) > int(last.timestamp() // width)
+
+
+class WatchState:
+    """Persisted watcher state: seen ids per channel, the pending queue, the
+    subscriber cache and when the last digest went out. Saved with an atomic
+    replace. A plain {channel_id: [video_id]} file from the first version is
+    read as the seen map."""
 
     def __init__(self, path: str | Path) -> None:
         self._path = Path(path)
-        self._data: dict[str, list[str]] = {}
-        if self._path.exists():
-            loaded = json.loads(self._path.read_text(encoding="utf-8"))
-            self._data = {str(k): [str(v) for v in vs] for k, vs in loaded.items()}
+        self.seen: dict[str, list[str]] = {}
+        self.pending: list[FeedEntry] = []
+        self.subscribers: dict[str, dict[str, Any]] = {}
+        self.last_digest: datetime | None = None
+        if not self._path.exists():
+            return
+        loaded = json.loads(self._path.read_text(encoding="utf-8"))
+        if "seen" not in loaded:
+            loaded = {"seen": loaded}
+            logger.info("youtube watch state migrated: channels=%d", len(loaded["seen"]))
+        self.seen = {str(k): [str(v) for v in vs] for k, vs in loaded["seen"].items()}
+        self.pending = [FeedEntry.from_json(item) for item in loaded.get("pending") or []]
+        self.subscribers = dict(loaded.get("subscribers") or {})
+        last = loaded.get("last_digest")
+        self.last_digest = datetime.fromisoformat(last) if last else None
 
     def knows(self, channel_id: str) -> bool:
-        return channel_id in self._data
+        return channel_id in self.seen
 
-    def seen(self, channel_id: str, video_id: str) -> bool:
-        return video_id in self._data.get(channel_id, ())
+    def is_seen(self, channel_id: str, video_id: str) -> bool:
+        return video_id in self.seen.get(channel_id, ())
 
     def mark(self, channel_id: str, video_ids: Sequence[str]) -> None:
-        current = self._data.setdefault(channel_id, [])
+        current = self.seen.setdefault(channel_id, [])
         for video_id in video_ids:
             if video_id not in current:
                 current.insert(0, video_id)
         del current[_SEEN_PER_CHANNEL:]
 
+    def enqueue(self, entry: FeedEntry) -> None:
+        self.mark(entry.channel_id, [entry.video_id])
+        self.pending.append(entry)
+
+    def subscriber_count(self, channel_id: str, now: datetime, ttl: timedelta) -> int | None:
+        cached = self.subscribers.get(channel_id)
+        if not cached:
+            return None
+        if now - datetime.fromisoformat(cached["fetched_at"]) > ttl:
+            return None
+        return int(cached["count"])
+
+    def cached_subscribers(self, channel_id: str) -> int | None:
+        cached = self.subscribers.get(channel_id)
+        return int(cached["count"]) if cached else None
+
     def save(self) -> None:
+        data = {
+            "seen": self.seen,
+            "pending": [entry.to_json() for entry in self.pending],
+            "subscribers": self.subscribers,
+            "last_digest": self.last_digest.isoformat() if self.last_digest else None,
+        }
         self._path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self._path.parent, prefix=self._path.name, suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(self._data, handle, ensure_ascii=False, indent=1)
+                json.dump(data, handle, ensure_ascii=False, indent=1)
             os.replace(tmp, self._path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
@@ -174,31 +265,38 @@ def _link_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).replace("[", "［").replace("]", "］").strip()
 
 
-def _digest_body(items: Sequence[DigestItem]) -> str:
-    lines: list[str] = []
-    current: tuple[str, str] | None = None
+def _digest_line(item: DigestItem) -> str:
+    parts = [item.channel.name]
+    if item.subscribers is not None:
+        parts.append(format_count_cn(item.subscribers))
+    parts.append(format_beijing(item.entry.published, "%m-%d %H:%M"))
+    if item.entry.is_short:
+        parts.append("Shorts")
+    title = _link_text(item.entry.title) or item.entry.video_id
+    parts.append(f"[{title}]({item.entry.url})")
+    return "- " + " · ".join(parts)
+
+
+def _digest_sections(items: Sequence[DigestItem]) -> list[tuple[str, str]]:
+    """Items arrive sorted by group order, so consecutive runs form a panel."""
+    sections: list[tuple[str, list[str]]] = []
     for item in items:
-        group = (item.channel.desk, item.channel.category)
-        if group != current:
-            if lines:
-                lines.append("")
-            heading = " · ".join(part for part in group if part) or "未分类"
-            lines.append(f"**{heading}**")
-            current = group
-        title = _link_text(item.title) or item.entry.video_id
-        lines.append(f"- {item.channel.name} · [{title}]({item.entry.url})")
-    return "\n".join(lines)
+        if not sections or sections[-1][0] != item.channel.group:
+            sections.append((item.channel.group, []))
+        sections[-1][1].append(_digest_line(item))
+    return [(f"{group} · {len(lines)} 条", "\n".join(lines)) for group, lines in sections]
 
 
 def build_digest_cards(items: Sequence[DigestItem], stamp: str) -> list[str]:
     """One card when it fits, otherwise consecutive parts that each fit."""
+    total = len(items)
     # Measure with the longest title a part can get, so no final part overflows.
-    widest_title = f"YouTube 更新 {len(items)} 条 · {stamp}（{len(items)}/{len(items)}）"
+    widest_title = f"YouTube 更新 {total} 条 · {stamp}（{total}/{total}）"
     chunks: list[list[DigestItem]] = []
     current: list[DigestItem] = []
     for item in items:
         candidate = [*current, item]
-        card = build_notice_card(widest_title, _digest_body(candidate))
+        card = build_panel_card(widest_title, _digest_sections(candidate))
         if current and card_message_wire_size(card) > _MAX_WIRE_BYTES:
             chunks.append(current)
             current = [item]
@@ -207,12 +305,11 @@ def build_digest_cards(items: Sequence[DigestItem], stamp: str) -> list[str]:
     if current:
         chunks.append(current)
 
-    total = len(items)
     cards: list[str] = []
     for index, chunk in enumerate(chunks, start=1):
         part = f"（{index}/{len(chunks)}）" if len(chunks) > 1 else ""
         title = f"YouTube 更新 {total} 条 · {stamp}{part}"
-        cards.append(build_notice_card(title, _digest_body(chunk)))
+        cards.append(build_panel_card(title, _digest_sections(chunk)))
     return cards
 
 
@@ -238,8 +335,9 @@ class YouTubeWatcher:
 
     async def run(self) -> None:
         logger.info(
-            "youtube watch started: interval=%ss channels_file=%s chat_id=%s",
+            "youtube watch started: poll=%ss digest=%smin channels_file=%s chat_id=%s",
             self._settings.youtube_watch_interval_seconds,
+            self._settings.youtube_watch_digest_interval_minutes,
             self._settings.youtube_watch_channels_file,
             self._chat_id(),
         )
@@ -270,9 +368,10 @@ class YouTubeWatcher:
                 return None
 
     async def _skip_reason(self, entry: FeedEntry, gate: asyncio.Semaphore) -> str | None:
-        """'short', 'live', 'upcoming', '' for a regular video, None if unknown."""
+        """'live', 'upcoming', '' to keep, None if unknown (retry next poll).
+        Shorts are kept without a page fetch: they cannot be live streams."""
         if entry.is_short:
-            return "short"
+            return ""
         async with gate:
             try:
                 response = await self._client.get(_WATCH_URL, params={"v": entry.video_id})
@@ -295,21 +394,157 @@ class YouTubeWatcher:
             return "live"
         return ""
 
-    async def _prepare(
-        self, item: tuple[WatchedChannel, FeedEntry], gate: asyncio.Semaphore
-    ) -> tuple[DigestItem, str]:
-        channel, entry = item
+    async def _refresh_subscribers(
+        self, channel_id: str, state: WatchState, now: datetime, gate: asyncio.Semaphore
+    ) -> None:
+        ttl = timedelta(hours=self._settings.youtube_watch_subscriber_ttl_hours)
+        if state.subscriber_count(channel_id, now, ttl) is not None:
+            return
         async with gate:
             try:
-                meta, card_json, _ = await self._preparer.prepare_link_card(entry.url)
+                response = await self._client.get(_CHANNEL_URL.format(channel_id))
+                response.raise_for_status()
+            except httpx.HTTPError as e:
+                logger.warning(
+                    "youtube channel page failed: id=%s error=%s",
+                    channel_id,
+                    str(e) or type(e).__name__,
+                )
+                return
+        count = parse_subscribers(response.text)
+        if count is None:
+            logger.warning("youtube subscriber count not found: id=%s", channel_id)
+            return
+        state.subscribers[channel_id] = {"count": count, "fetched_at": now.isoformat()}
+
+    async def _poll(
+        self, channels: list[WatchedChannel], state: WatchState, gate: asyncio.Semaphore
+    ) -> None:
+        feeds = await asyncio.gather(*(self._fetch_feed(c, gate) for c in channels))
+        cutoff = now_utc() - timedelta(hours=self._settings.youtube_watch_max_age_hours)
+        candidates: list[FeedEntry] = []
+        seeded = failed = stale = 0
+        for channel, entries in zip(channels, feeds, strict=True):
+            if entries is None:
+                failed += 1
+                continue
+            if not state.knows(channel.channel_id):
+                state.mark(channel.channel_id, [e.video_id for e in entries])
+                seeded += 1
+                continue
+            for entry in entries:
+                if state.is_seen(channel.channel_id, entry.video_id):
+                    continue
+                if entry.published < cutoff:
+                    state.mark(channel.channel_id, [entry.video_id])
+                    stale += 1
+                    continue
+                candidates.append(entry)
+
+        reasons = await asyncio.gather(*(self._skip_reason(e, gate) for e in candidates))
+        queued = shorts = 0
+        skipped: dict[str, int] = {}
+        for entry, reason in zip(candidates, reasons, strict=True):
+            if reason is None:
+                continue
+            if reason:
+                skipped[reason] = skipped.get(reason, 0) + 1
+                state.mark(entry.channel_id, [entry.video_id])
+                continue
+            state.enqueue(entry)
+            queued += 1
+            shorts += entry.is_short
+        logger.info(
+            "youtube watch poll: channels=%d failed=%d seeded=%d stale=%d candidates=%d "
+            "queued=%d shorts=%d skipped=%s pending=%d",
+            len(channels),
+            failed,
+            seeded,
+            stale,
+            len(candidates),
+            queued,
+            shorts,
+            skipped or "{}",
+            len(state.pending),
+        )
+
+    async def _send_digest(
+        self,
+        chat_id: str,
+        channels: list[WatchedChannel],
+        state: WatchState,
+        gate: asyncio.Semaphore,
+    ) -> int:
+        by_id = {c.channel_id: c for c in channels}
+        dropped = [e for e in state.pending if e.channel_id not in by_id]
+        if dropped:
+            logger.info("youtube watch dropped %d pending from removed channels", len(dropped))
+        entries = [e for e in state.pending if e.channel_id in by_id]
+        now = now_utc()
+        if not entries:
+            state.pending = []
+            return 0
+
+        channel_ids = sorted({e.channel_id for e in entries})
+        await asyncio.gather(
+            *(self._refresh_subscribers(cid, state, now, gate) for cid in channel_ids)
+        )
+        group_order: dict[str, int] = {}
+        for channel in channels:
+            group_order.setdefault(channel.group, len(group_order))
+        entries.sort(key=lambda e: (group_order[by_id[e.channel_id].group], e.published))
+        items = [
+            DigestItem(by_id[e.channel_id], e, state.cached_subscribers(e.channel_id))
+            for e in entries
+        ]
+
+        stamp = format_beijing(now, "%m-%d %H:%M")
+        digest_ids: list[str] = []
+        for card_json in build_digest_cards(items, stamp):
+            message_id = await self._sender.send_to_chat_returning_id(card_json, chat_id)
+            if message_id is None:
+                logger.error("youtube digest send failed; pending kept for next poll")
+                return 0
+            digest_ids.append(message_id)
+        # The digest is out: clear the queue before the per-video cards, so a
+        # crash below never repeats the digest.
+        state.pending = []
+        state.last_digest = now
+        state.save()
+        logger.info(
+            "youtube digest sent: videos=%d shorts=%d cards=%d chat_id=%s",
+            len(items),
+            sum(1 for item in items if item.entry.is_short),
+            len(digest_ids),
+            chat_id,
+        )
+
+        root = digest_ids[0]
+        failed = 0
+        for item in items:
+            try:
+                async with gate:
+                    _, card_json, _ = await self._preparer.prepare_link_card(item.entry.url)
             except Exception:
-                logger.exception("youtube card preparation failed: video=%s", entry.video_id)
-                meta, card_json = None, ""
-        title = (meta.translated_title or meta.title) if meta else ""
-        return DigestItem(channel, entry, title or entry.title), card_json
+                logger.exception("youtube card preparation failed: video=%s", item.entry.video_id)
+                failed += 1
+                continue
+            sent = (
+                await self._sender.reply_in_thread(card_json, root)
+                if root
+                else await self._sender.send_to_chat(card_json, chat_id)
+            )
+            if not sent:
+                failed += 1
+                logger.error("youtube video card send failed: video=%s", item.entry.video_id)
+        logger.info(
+            "youtube video cards sent: ok=%d failed=%d root=%s", len(items) - failed, failed, root
+        )
+        return len(items)
 
     async def check_once(self) -> int:
-        """Run one round; return how many videos were announced."""
+        """Poll once and, when a digest is due, send it. Return how many videos
+        the digest announced (0 when none went out)."""
         chat_id = self._chat_id()
         if not chat_id:
             logger.warning("youtube watch skipped: no youtube_watch_chat_id or report_chat_id")
@@ -319,91 +554,16 @@ class YouTubeWatcher:
         except (OSError, yaml.YAMLError) as e:
             logger.error("youtube watch list unreadable: %s", e)
             return 0
-        store = SeenStore(self._settings.youtube_watch_state_file)
+        state = WatchState(self._settings.youtube_watch_state_file)
         gate = asyncio.Semaphore(self._settings.youtube_watch_concurrency)
-        feeds = await asyncio.gather(*(self._fetch_feed(c, gate) for c in channels))
+        await self._poll(channels, state, gate)
+        state.save()
 
-        cutoff = now_utc() - timedelta(hours=self._settings.youtube_watch_max_age_hours)
-        candidates: list[tuple[WatchedChannel, FeedEntry]] = []
-        seeded = failed = stale = 0
-        for channel, entries in zip(channels, feeds, strict=True):
-            if entries is None:
-                failed += 1
-                continue
-            if not store.knows(channel.channel_id):
-                store.mark(channel.channel_id, [e.video_id for e in entries])
-                seeded += 1
-                continue
-            for entry in entries:
-                if store.seen(channel.channel_id, entry.video_id):
-                    continue
-                if entry.published < cutoff:
-                    store.mark(channel.channel_id, [entry.video_id])
-                    stale += 1
-                    continue
-                candidates.append((channel, entry))
-
-        reasons = await asyncio.gather(*(self._skip_reason(e, gate) for _, e in candidates))
-        regular: list[tuple[WatchedChannel, FeedEntry]] = []
-        skipped: dict[str, int] = {}
-        for (channel, entry), reason in zip(candidates, reasons, strict=True):
-            if reason is None:
-                continue  # unknown: retry next round
-            if reason:
-                skipped[reason] = skipped.get(reason, 0) + 1
-                store.mark(channel.channel_id, [entry.video_id])
-                continue
-            regular.append((channel, entry))
-        store.save()
-
-        logger.info(
-            "youtube watch round: channels=%d failed=%d seeded=%d stale=%d candidates=%d "
-            "regular=%d skipped=%s",
-            len(channels),
-            failed,
-            seeded,
-            stale,
-            len(candidates),
-            len(regular),
-            skipped or "{}",
+        due = digest_due(
+            now_utc(), state.last_digest, self._settings.youtube_watch_digest_interval_minutes
         )
-        if not regular:
+        if not state.pending or not due:
             return 0
-
-        order = {c.channel_id: index for index, c in enumerate(channels)}
-        regular.sort(key=lambda pair: (order[pair[0].channel_id], pair[1].published))
-        prepared = await asyncio.gather(*(self._prepare(pair, gate) for pair in regular))
-        items = [item for item, _ in prepared]
-
-        stamp = format_beijing(now_utc(), "%m-%d %H:%M")
-        digest_ids: list[str] = []
-        for card_json in build_digest_cards(items, stamp):
-            message_id = await self._sender.send_to_chat_returning_id(card_json, chat_id)
-            if message_id is None:
-                logger.error("youtube digest send failed; will retry next round")
-                return 0
-            digest_ids.append(message_id)
-        # The digest is out: from here on a retry would repeat it, so record
-        # every announced video even if its own card fails below.
-        for item in items:
-            store.mark(item.channel.channel_id, [item.entry.video_id])
-        store.save()
-
-        root = digest_ids[0]
-        for item, card_json in prepared:
-            if not card_json:
-                continue
-            sent = (
-                await self._sender.reply_in_thread(card_json, root)
-                if root
-                else await self._sender.send_to_chat(card_json, chat_id)
-            )
-            if not sent:
-                logger.error("youtube video card send failed: video=%s", item.entry.video_id)
-        logger.info(
-            "youtube watch announced %d video(s): chat_id=%s digest_cards=%d",
-            len(items),
-            chat_id,
-            len(digest_ids),
-        )
-        return len(items)
+        announced = await self._send_digest(chat_id, channels, state, gate)
+        state.save()
+        return announced

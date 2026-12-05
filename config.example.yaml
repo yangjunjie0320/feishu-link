@@ -50,14 +50,17 @@ net_monitor_deep_urls:
   - https://www.tiktok.com/@bmwfann.1/video/7678386323341708575
 net_monitor_chat_id: ""          # empty falls back to report_chat_id, then archive_chat_id
 
-# YouTube channel update alerts: poll channel RSS from youtube_watch.yaml and
-# push new regular videos (no Shorts, live or premieres). See DESIGN.md (2026-12-05).
+# YouTube channel update alerts: poll channel RSS from youtube_watch.yaml, queue
+# new videos (Shorts included; live streams and premieres skipped) and post one
+# folded digest per interval. See DESIGN.md (2026-12-05).
 youtube_watch_enabled: false
 youtube_watch_chat_id: ""        # empty falls back to report_chat_id
 youtube_watch_interval_seconds: 600
 youtube_watch_channels_file: "youtube_watch.yaml"
 youtube_watch_state_file: "state/youtube_watch.json"
 youtube_watch_max_age_hours: 24
+youtube_watch_digest_interval_minutes: 60   # 60 = one digest per hour, on the hour
+youtube_watch_subscriber_ttl_hours: 24
 
 # Optional: YouTube Data API v3 key (for duration + channel info)
 # Without this, falls back to OG scraping (no duration).

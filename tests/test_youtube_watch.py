@@ -1,7 +1,6 @@
 import json
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -14,19 +13,23 @@ from src.time_utils import now_utc
 from src.youtube_watch import (
     DigestItem,
     FeedEntry,
-    SeenStore,
     WatchedChannel,
+    WatchState,
     YouTubeWatcher,
     build_digest_cards,
+    digest_due,
+    format_count_cn,
     live_flags,
     load_channels,
     parse_feed,
+    parse_subscribers,
 )
 
 FEED = "https://www.youtube.com/feeds/videos.xml"
 WATCH = "https://www.youtube.com/watch"
 CH_A = "UCaaaaaaaaaaaaaaaaaaaaaa"
 CH_B = "UCbbbbbbbbbbbbbbbbbbbbbb"
+CHANNEL_PAGE = "https://www.youtube.com/channel/{}"
 
 
 def feed_xml(channel_id: str, entries: list[tuple[str, str, float, bool]]) -> str:
@@ -58,15 +61,17 @@ def watch_page(video_id: str, *, live: bool = False, upcoming: bool = False) -> 
     return details + "}" + " " * 40_000 + '"isUpcoming":true,"isLiveContent":true'
 
 
+def channel_page(subscribers: str) -> str:
+    return f'..."metadataParts":[{{"text":{{"content":"{subscribers} subscribers"}}}}]...'
+
+
 def write_channels(path: Path) -> None:
     path.write_text(
         f"""
-- desk: 思想与评论
-  category: 商业与公司
+- group: 中国汽车
   channels:
     - {{id: {CH_A}, name: Alpha}}
-- desk: 汽车内容
-  category: 泛汽车
+- group: 电车科技
   channels:
     - {{id: {CH_B}, name: Beta}}
     - {{id: {CH_A}, name: Alpha again}}
@@ -81,22 +86,29 @@ class FakePreparer:
 
     async def prepare_link_card(self, url: str) -> tuple[LinkMetadata, str, bool]:
         self.urls.append(url)
-        video_id = url.rsplit("=", 1)[-1]
-        meta = LinkMetadata(
-            source_url=url,
-            title=f"title {video_id}",
-            translated_title=f"标题 {video_id}",
-            platform="youtube",
-        )
+        video_id = url.rstrip("/").rsplit("/", 1)[-1].rsplit("=", 1)[-1]
+        meta = LinkMetadata(source_url=url, title=f"title {video_id}", platform="youtube")
         return meta, json.dumps({"card": video_id}), True
 
 
-def make_sender(digest_id: str | None = "om_digest") -> AsyncMock:
-    sender = AsyncMock()
-    sender.send_to_chat_returning_id = AsyncMock(return_value=digest_id)
-    sender.reply_in_thread = AsyncMock(return_value=True)
-    sender.send_to_chat = AsyncMock(return_value=True)
-    return sender
+class FakeSender:
+    def __init__(self, digest_id: str | None = "om_digest") -> None:
+        self.digest_id = digest_id
+        self.digests: list[str] = []
+        self.replies: list[tuple[str, str]] = []
+
+    async def send_to_chat_returning_id(self, card_json: str, chat_id: str) -> str | None:
+        assert chat_id == "oc_watch"
+        if self.digest_id is not None:
+            self.digests.append(card_json)
+        return self.digest_id
+
+    async def reply_in_thread(self, card_json: str, message_id: str) -> bool:
+        self.replies.append((card_json, message_id))
+        return True
+
+    async def send_to_chat(self, card_json: str, chat_id: str) -> bool:
+        return True
 
 
 @pytest.fixture
@@ -105,13 +117,14 @@ def setup(tmp_path: Path):
     write_channels(channels)
     settings = Settings(
         youtube_watch_enabled=True,
+        youtube_watch_chat_id="oc_watch",
         report_chat_id="oc_report",
         youtube_watch_channels_file=str(channels),
         youtube_watch_state_file=str(tmp_path / "state" / "youtube_watch.json"),
     )
     preparer = FakePreparer()
-    sender = make_sender()
-    watcher = YouTubeWatcher(settings, preparer, sender, client=httpx.AsyncClient())
+    sender = FakeSender()
+    watcher = YouTubeWatcher(settings, preparer, sender, client=httpx.AsyncClient())  # type: ignore[arg-type]
     return settings, watcher, preparer, sender
 
 
@@ -122,6 +135,46 @@ def mock_feeds(a: list[tuple[str, str, float, bool]], b: list[tuple[str, str, fl
     respx.get(FEED, params={"channel_id": CH_B}).mock(
         return_value=httpx.Response(200, text=feed_xml(CH_B, b))
     )
+
+
+def mock_watch(video_id: str, **flags: bool) -> respx.Route:
+    return respx.get(WATCH, params={"v": video_id}).mock(
+        return_value=httpx.Response(200, text=watch_page(video_id, **flags))
+    )
+
+
+def mock_subscribers(a: str = "8.03M", b: str = "3.45K") -> tuple[respx.Route, respx.Route]:
+    return (
+        respx.get(CHANNEL_PAGE.format(CH_A)).mock(
+            return_value=httpx.Response(200, text=channel_page(a))
+        ),
+        respx.get(CHANNEL_PAGE.format(CH_B)).mock(
+            return_value=httpx.Response(200, text=channel_page(b))
+        ),
+    )
+
+
+def set_last_digest(settings: Settings, when: datetime | None) -> None:
+    path = Path(settings.youtube_watch_state_file)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["last_digest"] = when.isoformat() if when else None
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def digest_lines(card_json: str) -> dict[str, list[str]]:
+    card = json.loads(card_json)
+    return {
+        panel["header"]["title"]["content"].strip("*"): panel["elements"][0]["content"].split("\n")
+        for panel in card["body"]["elements"]
+    }
+
+
+async def seed(watcher: YouTubeWatcher) -> None:
+    mock_feeds([("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
+    await watcher.check_once()
+
+
+# --- parsing and formatting -------------------------------------------------
 
 
 def test_parse_feed_reads_entries_and_marks_shorts() -> None:
@@ -135,15 +188,15 @@ def test_parse_feed_reads_entries_and_marks_shorts() -> None:
     assert entries[1].is_short
 
 
-def test_load_channels_keeps_first_group_for_duplicates(tmp_path: Path) -> None:
+def test_load_channels_reads_groups_and_keeps_first_for_duplicates(tmp_path: Path) -> None:
     path = tmp_path / "list.yaml"
     write_channels(path)
 
     channels = load_channels(path)
 
-    assert [(c.channel_id, c.name, c.category) for c in channels] == [
-        (CH_A, "Alpha", "商业与公司"),
-        (CH_B, "Beta", "泛汽车"),
+    assert [(c.channel_id, c.name, c.group) for c in channels] == [
+        (CH_A, "Alpha", "中国汽车"),
+        (CH_B, "Beta", "电车科技"),
     ]
 
 
@@ -154,155 +207,319 @@ def test_live_flags_only_read_the_pages_own_video() -> None:
     assert live_flags("<html>consent</html>", "v1") is None
 
 
-def test_seen_store_round_trips_and_caps(tmp_path: Path) -> None:
-    path = tmp_path / "state" / "seen.json"
-    store = SeenStore(path)
-    store.mark(CH_A, [f"v{i}" for i in range(60)])
-    store.save()
+@pytest.mark.parametrize(
+    ("text", "count"),
+    [("8.03M", 8_030_000), ("3.45K", 3_450), ("960", 960), ("1.2B", 1_200_000_000)],
+)
+def test_parse_subscribers(text: str, count: int) -> None:
+    assert parse_subscribers(channel_page(text)) == count
 
-    reloaded = SeenStore(path)
-    assert reloaded.knows(CH_A)
-    assert reloaded.seen(CH_A, "v59")
-    assert not reloaded.seen(CH_A, "v0")
-    assert not reloaded.knows(CH_B)
+
+def test_parse_subscribers_missing() -> None:
+    assert parse_subscribers("<html></html>") is None
+
+
+@pytest.mark.parametrize(
+    ("count", "text"),
+    [
+        (8_030_000, "803万"),
+        (32_000, "3.2万"),
+        (60_700, "6.1万"),
+        (10_000, "1万"),
+        (3_450, "3450"),
+        (125_000_000, "1.2亿"),
+        (100_000_000, "1亿"),
+    ],
+)
+def test_format_count_cn(count: int, text: str) -> None:
+    assert format_count_cn(count) == text
+
+
+def test_digest_due_turns_over_on_the_hour() -> None:
+    last = datetime(2026, 12, 5, 14, 5, tzinfo=UTC)  # 22:05 Beijing
+
+    assert digest_due(last, None, 60)
+    assert not digest_due(last + timedelta(minutes=50), last, 60)  # 22:55
+    assert digest_due(last + timedelta(minutes=56), last, 60)  # 23:01
+    assert digest_due(last + timedelta(minutes=26), last, 30)  # 22:31
+
+
+# --- state -------------------------------------------------------------------
+
+
+def test_state_round_trips_and_caps(tmp_path: Path) -> None:
+    path = tmp_path / "state" / "seen.json"
+    state = WatchState(path)
+    state.mark(CH_A, [f"v{i}" for i in range(60)])
+    entry = FeedEntry("p1", CH_B, "Pending", "https://www.youtube.com/shorts/p1", now_utc())
+    state.enqueue(entry)
+    state.subscribers[CH_A] = {"count": 5, "fetched_at": now_utc().isoformat()}
+    state.last_digest = now_utc()
+    state.save()
+
+    reloaded = WatchState(path)
+    assert reloaded.is_seen(CH_A, "v59")
+    assert not reloaded.is_seen(CH_A, "v0")
+    assert reloaded.is_seen(CH_B, "p1")
+    assert reloaded.pending == [entry]
+    assert reloaded.cached_subscribers(CH_A) == 5
+    assert reloaded.last_digest == state.last_digest
     assert list(path.parent.glob("*.tmp")) == []
 
 
-def test_digest_groups_by_desk_and_links_titles() -> None:
-    a = WatchedChannel(CH_A, "Alpha", "思想与评论", "商业与公司")
-    entry = FeedEntry("v1", CH_A, "One", "https://www.youtube.com/watch?v=v1", now_utc())
+def test_state_migrates_first_version_file(tmp_path: Path) -> None:
+    path = tmp_path / "seen.json"
+    path.write_text(json.dumps({CH_A: ["a1", "a2"]}), encoding="utf-8")
 
-    cards = build_digest_cards([DigestItem(a, entry, "标题 [一]")], "12-05 21:40")
+    state = WatchState(path)
 
-    card = json.loads(cards[0])
-    assert card["header"]["title"]["content"] == "YouTube 更新 1 条 · 12-05 21:40"
-    body = card["body"]["elements"][0]["content"]
-    assert "**思想与评论 · 商业与公司**" in body
-    assert "- Alpha · [标题 ［一］](https://www.youtube.com/watch?v=v1)" in body
+    assert state.is_seen(CH_A, "a2")
+    assert state.pending == []
+    assert state.last_digest is None
+
+
+def test_subscriber_cache_expires(tmp_path: Path) -> None:
+    state = WatchState(tmp_path / "s.json")
+    now = now_utc()
+    state.subscribers[CH_A] = {"count": 7, "fetched_at": (now - timedelta(hours=25)).isoformat()}
+
+    assert state.subscriber_count(CH_A, now, timedelta(hours=24)) is None
+    assert state.subscriber_count(CH_A, now, timedelta(hours=26)) == 7
+    assert state.cached_subscribers(CH_A) == 7
+
+
+# --- digest card ---------------------------------------------------------------
+
+
+def _item(
+    channel: WatchedChannel,
+    video_id: str,
+    title: str,
+    *,
+    short: bool = False,
+    subscribers: int | None = 32_000,
+) -> DigestItem:
+    url = (
+        f"https://www.youtube.com/shorts/{video_id}"
+        if short
+        else f"https://www.youtube.com/watch?v={video_id}"
+    )
+    published = datetime(2026, 12, 5, 14, 41, tzinfo=UTC)  # 22:41 Beijing
+    return DigestItem(
+        channel, FeedEntry(video_id, channel.channel_id, title, url, published), subscribers
+    )
+
+
+def test_digest_card_folds_each_group_with_line_format() -> None:
+    a = WatchedChannel(CH_A, "Kim Java", "电车科技")
+    b = WatchedChannel(CH_B, "DPCcars", "新车速报")
+    items = [
+        _item(a, "v1", "Tesla Just Dropped a [BOMBSHELL]"),
+        _item(a, "s1", "Short one", short=True, subscribers=None),
+        _item(b, "v2", "Cybertruck", subscribers=440_000),
+    ]
+
+    (card_json,) = build_digest_cards(items, "12-05 23:00")
+
+    card = json.loads(card_json)
+    assert card["header"]["title"]["content"] == "YouTube 更新 3 条 · 12-05 23:00"
+    assert all(p["expanded"] is False for p in card["body"]["elements"])
+    assert digest_lines(card_json) == {
+        "电车科技 · 2 条": [
+            "- Kim Java · 3.2万 · 12-05 22:41 · "
+            "[Tesla Just Dropped a ［BOMBSHELL］](https://www.youtube.com/watch?v=v1)",
+            "- Kim Java · 12-05 22:41 · Shorts · [Short one](https://www.youtube.com/shorts/s1)",
+        ],
+        "新车速报 · 1 条": [
+            "- DPCcars · 44万 · 12-05 22:41 · [Cybertruck](https://www.youtube.com/watch?v=v2)",
+        ],
+    }
 
 
 def test_digest_splits_into_parts_that_fit() -> None:
-    a = WatchedChannel(CH_A, "Alpha", "思想与评论", "商业与公司")
-    items = [
-        DigestItem(
-            a,
-            FeedEntry(f"v{i}", CH_A, "t", f"https://www.youtube.com/watch?v=v{i}", now_utc()),
-            "很长的标题" * 20,
-        )
-        for i in range(120)
-    ]
+    a = WatchedChannel(CH_A, "Alpha", "中国汽车")
+    items = [_item(a, f"v{i}", "Very long title " * 12) for i in range(150)]
 
-    cards = build_digest_cards(items, "12-05 21:40")
+    cards = build_digest_cards(items, "12-05 23:00")
 
     assert len(cards) > 1
     assert all(card_message_wire_size(card) <= 24 * 1024 for card in cards)
     titles = [json.loads(card)["header"]["title"]["content"] for card in cards]
-    assert titles[0] == f"YouTube 更新 120 条 · 12-05 21:40（1/{len(cards)}）"
-    bodies = "".join(json.loads(card)["body"]["elements"][0]["content"] for card in cards)
-    assert bodies.count("- Alpha · ") == 120
+    assert titles[0] == f"YouTube 更新 150 条 · 12-05 23:00（1/{len(cards)}）"
+    assert sum(len(lines) for card in cards for lines in digest_lines(card).values()) == 150
+
+
+# --- watcher -------------------------------------------------------------------
 
 
 @respx.mock
-async def test_first_round_seeds_without_sending(setup) -> None:
-    _, watcher, preparer, sender = setup
-    mock_feeds([("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
+async def test_first_poll_seeds_without_queueing(setup) -> None:
+    settings, watcher, preparer, sender = setup
 
-    assert await watcher.check_once() == 0
+    await seed(watcher)
 
-    sender.send_to_chat_returning_id.assert_not_awaited()
+    assert sender.digests == []
     assert preparer.urls == []
+    assert WatchState(settings.youtube_watch_state_file).pending == []
 
 
 @respx.mock
-async def test_new_regular_video_sends_digest_then_thread_card(setup) -> None:
+async def test_new_videos_and_shorts_go_out_in_one_digest_with_thread_cards(setup) -> None:
     settings, watcher, _preparer, sender = setup
-    mock_feeds([("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
-    await watcher.check_once()
-
-    mock_feeds([("a2", "A2", 0.1, False), ("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
-    respx.get(WATCH, params={"v": "a2"}).mock(
-        return_value=httpx.Response(200, text=watch_page("a2"))
-    )
-
-    assert await watcher.check_once() == 1
-
-    digest, chat_id = sender.send_to_chat_returning_id.await_args.args
-    assert chat_id == "oc_report"
-    body = json.loads(digest)["body"]["elements"][0]["content"]
-    assert "- Alpha · [标题 a2](https://www.youtube.com/watch?v=a2)" in body
-    sender.reply_in_thread.assert_awaited_once_with(json.dumps({"card": "a2"}), "om_digest")
-    assert SeenStore(settings.youtube_watch_state_file).seen(CH_A, "a2")
-
-    # Already announced: the next round stays quiet.
-    sender.send_to_chat_returning_id.reset_mock()
-    assert await watcher.check_once() == 0
-    sender.send_to_chat_returning_id.assert_not_awaited()
-
-
-@respx.mock
-async def test_shorts_live_upcoming_and_stale_are_skipped(setup) -> None:
-    settings, watcher, _preparer, sender = setup
-    mock_feeds([("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
-    await watcher.check_once()
+    await seed(watcher)
 
     mock_feeds(
-        [("s1", "Short", 0.1, True), ("l1", "Live", 0.1, False), ("a1", "A1", 1, False)],
-        [("u1", "Upcoming", 0.1, False), ("old", "Old", 48, False), ("b1", "B1", 1, False)],
+        [("a2", "Regular A2", 0.5, False), ("a1", "A1", 1, False)],
+        [("bs", "Short B", 0.2, True), ("b1", "B1", 1, False)],
     )
-    respx.get(WATCH, params={"v": "l1"}).mock(
-        return_value=httpx.Response(200, text=watch_page("l1", live=True))
-    )
-    respx.get(WATCH, params={"v": "u1"}).mock(
-        return_value=httpx.Response(200, text=watch_page("u1", upcoming=True))
-    )
+    mock_watch("a2")
+    mock_subscribers()
 
-    assert await watcher.check_once() == 0
+    assert await watcher.check_once() == 2
 
-    sender.send_to_chat_returning_id.assert_not_awaited()
-    store = SeenStore(settings.youtube_watch_state_file)
-    assert all(store.seen(CH_A, v) for v in ("s1", "l1"))
-    assert all(store.seen(CH_B, v) for v in ("u1", "old"))
+    (digest,) = sender.digests
+    lines = digest_lines(digest)
+    assert list(lines) == ["中国汽车 · 1 条", "电车科技 · 1 条"]
+    assert lines["中国汽车 · 1 条"][0].startswith("- Alpha · 803万 · ")
+    assert lines["中国汽车 · 1 条"][0].endswith("[Regular A2](https://www.youtube.com/watch?v=a2)")
+    assert " · Shorts · [Short B](https://www.youtube.com/shorts/bs)" in lines["电车科技 · 1 条"][0]
+    assert lines["电车科技 · 1 条"][0].startswith("- Beta · 3450 · ")
+    assert sender.replies == [
+        (json.dumps({"card": "a2"}), "om_digest"),
+        (json.dumps({"card": "bs"}), "om_digest"),
+    ]
+    state = WatchState(settings.youtube_watch_state_file)
+    assert state.pending == []
+    assert state.last_digest is not None
+    assert state.is_seen(CH_A, "a2")
 
 
 @respx.mock
-async def test_unknown_live_status_is_retried_next_round(setup) -> None:
-    settings, watcher, _, _sender = setup
-    mock_feeds([("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
-    await watcher.check_once()
+async def test_polls_only_queue_until_the_next_slot(setup) -> None:
+    settings, watcher, _, sender = setup
+    await seed(watcher)
+    set_last_digest(settings, now_utc())
 
     mock_feeds([("a2", "A2", 0.1, False), ("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
-    route = respx.get(WATCH, params={"v": "a2"})
-    route.mock(return_value=httpx.Response(500))
+    mock_watch("a2")
+    mock_subscribers()
 
     assert await watcher.check_once() == 0
-    assert not SeenStore(settings.youtube_watch_state_file).seen(CH_A, "a2")
+    assert sender.digests == []
+    assert [e.video_id for e in WatchState(settings.youtube_watch_state_file).pending] == ["a2"]
+
+    # Restarted process, same queue: once the slot turns over the digest goes out.
+    set_last_digest(settings, now_utc() - timedelta(hours=2))
+    watcher2 = YouTubeWatcher(settings, FakePreparer(), sender, client=httpx.AsyncClient())  # type: ignore[arg-type]
+    assert await watcher2.check_once() == 1
+    assert len(sender.digests) == 1
+
+
+@respx.mock
+async def test_live_and_upcoming_are_skipped_and_stale_is_ignored(setup) -> None:
+    settings, watcher, _, sender = setup
+    await seed(watcher)
+
+    mock_feeds(
+        [("l1", "Live", 0.1, False), ("a1", "A1", 1, False)],
+        [("u1", "Upcoming", 0.1, False), ("old", "Old", 48, False), ("b1", "B1", 1, False)],
+    )
+    mock_watch("l1", live=True)
+    mock_watch("u1", upcoming=True)
+
+    assert await watcher.check_once() == 0
+
+    assert sender.digests == []
+    state = WatchState(settings.youtube_watch_state_file)
+    assert state.pending == []
+    assert state.is_seen(CH_A, "l1")
+    assert state.is_seen(CH_B, "u1")
+    assert state.is_seen(CH_B, "old")
+
+
+@respx.mock
+async def test_unknown_live_status_is_retried_next_poll(setup) -> None:
+    settings, watcher, _, _ = setup
+    await seed(watcher)
+
+    mock_feeds([("a2", "A2", 0.1, False), ("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
+    route = respx.get(WATCH, params={"v": "a2"}).mock(return_value=httpx.Response(500))
+    mock_subscribers()
+
+    assert await watcher.check_once() == 0
+    assert not WatchState(settings.youtube_watch_state_file).is_seen(CH_A, "a2")
 
     route.mock(return_value=httpx.Response(200, text=watch_page("a2")))
     assert await watcher.check_once() == 1
 
 
 @respx.mock
-async def test_failed_digest_is_retried_and_sends_no_cards(setup) -> None:
+async def test_failed_digest_keeps_the_queue(setup) -> None:
     settings, watcher, _, sender = setup
-    mock_feeds([("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
-    await watcher.check_once()
+    await seed(watcher)
+    sender.digest_id = None
 
     mock_feeds([("a2", "A2", 0.1, False), ("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
-    respx.get(WATCH, params={"v": "a2"}).mock(
-        return_value=httpx.Response(200, text=watch_page("a2"))
-    )
-    sender.send_to_chat_returning_id.return_value = None
+    mock_watch("a2")
+    mock_subscribers()
 
     assert await watcher.check_once() == 0
-    sender.reply_in_thread.assert_not_awaited()
-    assert not SeenStore(settings.youtube_watch_state_file).seen(CH_A, "a2")
+    assert sender.replies == []
+    state = WatchState(settings.youtube_watch_state_file)
+    assert [e.video_id for e in state.pending] == ["a2"]
+    assert state.last_digest is None
+
+    sender.digest_id = "om_retry"
+    assert await watcher.check_once() == 1
+    assert sender.replies == [(json.dumps({"card": "a2"}), "om_retry")]
+
+
+@respx.mock
+async def test_subscriber_cache_skips_fresh_channels_and_tolerates_failures(setup) -> None:
+    settings, watcher, _, sender = setup
+    await seed(watcher)
+    state = WatchState(settings.youtube_watch_state_file)
+    state.subscribers[CH_A] = {"count": 1_500_000, "fetched_at": now_utc().isoformat()}
+    state.save()
+
+    mock_feeds(
+        [("a2", "A2", 0.1, False), ("a1", "A1", 1, False)],
+        [("b2", "B2", 0.1, False), ("b1", "B1", 1, False)],
+    )
+    mock_watch("a2")
+    mock_watch("b2")
+    page_a = respx.get(CHANNEL_PAGE.format(CH_A)).mock(return_value=httpx.Response(200))
+    respx.get(CHANNEL_PAGE.format(CH_B)).mock(return_value=httpx.Response(503))
+
+    assert await watcher.check_once() == 2
+
+    assert not page_a.called
+    lines = digest_lines(sender.digests[0])
+    assert lines["中国汽车 · 1 条"][0].startswith("- Alpha · 150万 · ")
+    assert lines["电车科技 · 1 条"][0].startswith("- Beta · 12-")
+
+
+@respx.mock
+async def test_pending_from_removed_channel_is_dropped(setup) -> None:
+    settings, watcher, _, sender = setup
+    await seed(watcher)
+    state = WatchState(settings.youtube_watch_state_file)
+    gone = "UCgggggggggggggggggggggg"
+    state.mark(gone, ["g0"])
+    state.enqueue(FeedEntry("g1", gone, "Gone", "https://www.youtube.com/watch?v=g1", now_utc()))
+    state.save()
+
+    mock_feeds([("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
+
+    assert await watcher.check_once() == 0
+    assert sender.digests == []
+    assert WatchState(settings.youtube_watch_state_file).pending == []
 
 
 @respx.mock
 async def test_one_failing_feed_does_not_block_others(setup) -> None:
     _, watcher, _, sender = setup
-    mock_feeds([("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
-    await watcher.check_once()
+    await seed(watcher)
 
     respx.get(FEED, params={"channel_id": CH_A}).mock(return_value=httpx.Response(404))
     respx.get(FEED, params={"channel_id": CH_B}).mock(
@@ -310,9 +527,8 @@ async def test_one_failing_feed_does_not_block_others(setup) -> None:
             200, text=feed_xml(CH_B, [("b2", "B2", 0.1, False), ("b1", "B1", 1, False)])
         )
     )
-    respx.get(WATCH, params={"v": "b2"}).mock(
-        return_value=httpx.Response(200, text=watch_page("b2"))
-    )
+    mock_watch("b2")
+    mock_subscribers()
 
     assert await watcher.check_once() == 1
-    sender.reply_in_thread.assert_awaited_once()
+    assert len(sender.replies) == 1
