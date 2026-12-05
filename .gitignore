@@ -3,6 +3,8 @@ cookies/
 browser-data/
 config.yaml
 config.local.yaml
+youtube_watch.yaml
+state/
 .env
 .DS_Store
 uv.lock

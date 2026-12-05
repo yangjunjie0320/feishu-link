@@ -15,6 +15,7 @@ from src.listener import LarkEventListener, ListenerEvent
 from src.net_monitor import NetMonitor
 from src.pipeline import Pipeline
 from src.sender import CardSender
+from src.youtube_watch import YouTubeWatcher
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,13 @@ async def _run(settings: Settings) -> None:
         )
         tasks.add(monitor_task)
         monitor_task.add_done_callback(tasks.discard)
+
+    if settings.youtube_watch_enabled:
+        watch_task = asyncio.create_task(
+            YouTubeWatcher(settings, pipeline, CardSender(settings, lark_client)).run()
+        )
+        tasks.add(watch_task)
+        watch_task.add_done_callback(tasks.discard)
 
     logger.info("feishu-link started (mode=%s)", settings.mode.value)
     # Each event runs as its own task so a slow handler (comment analysis,

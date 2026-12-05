@@ -134,6 +134,19 @@ class Settings(BaseSettings):
     net_monitor_chat_id: str = ""  # empty falls back to report_chat_id, then archive_chat_id
 
     youtube_api_key: str = ""
+
+    # YouTube channel update alerts: poll channel RSS and push new regular videos.
+    youtube_watch_enabled: bool = False
+    youtube_watch_chat_id: str = ""  # empty falls back to report_chat_id
+    youtube_watch_interval_seconds: float = Field(default=600.0, gt=0)
+    youtube_watch_channels_file: str = "youtube_watch.yaml"
+    youtube_watch_state_file: str = "state/youtube_watch.json"
+    # Older entries are only recorded as seen, so a newly added channel or a
+    # long outage never floods the chat with its back catalogue.
+    youtube_watch_max_age_hours: float = Field(default=24.0, gt=0)
+    youtube_watch_concurrency: int = Field(default=4, ge=1)
+    youtube_watch_feed_timeout: float = Field(default=20.0, gt=0)
+
     link_allowlist: list[str] = []
     link_blacklist: list[str] = []
 

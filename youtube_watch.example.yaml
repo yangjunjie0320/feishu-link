@@ -1,0 +1,11 @@
+# Watch list for the YouTube update alerts (copy to youtube_watch.yaml).
+# Groups are shown in this order; a channel listed twice keeps its first group.
+- desk: 思想与评论
+  category: 商业与公司
+  channels:
+    - {id: UCvJJ_dzjViJCoLf5uKUTwoA, name: CNBC}
+    - {id: UCcyq283he07B7_KUX07mmtA, name: Business Insider}
+- desk: 汽车内容
+  category: 泛汽车大频道
+  channels:
+    - {id: UCsqjHFMB_JYTaEnf_vmTNqg, name: Doug DeMuro}
