@@ -3,9 +3,10 @@
 Every poll queues new videos (Shorts included; live streams, upcoming streams
 and premieres skipped). Once per digest interval the queue goes out as one
 digest card with a collapsed panel per group, each line naming the channel,
-its subscriber count, the Beijing publish time and the original title linking
-to the video; the standard video card for each item then follows inside the
-digest's thread. See DESIGN.md (2026-12-05).
+its subscriber count, the Beijing publish time and the Chinese title (the
+original when translation fails) linking to the video; the standard video
+card for each item then follows inside the digest's thread. See DESIGN.md
+(2026-12-05).
 """
 
 from __future__ import annotations
@@ -118,6 +119,9 @@ class DigestItem:
     channel: WatchedChannel
     entry: FeedEntry
     subscribers: int | None = None
+    # Chinese title from the card's translation; empty falls back to the
+    # original feed title.
+    title: str = ""
 
 
 class CardPreparer(Protocol):
@@ -294,7 +298,7 @@ def _digest_line(item: DigestItem) -> str:
     parts.append(format_beijing(item.entry.published, "%m-%d %H:%M"))
     if item.entry.is_short:
         parts.append("Shorts")
-    title = _link_text(item.entry.title) or item.entry.video_id
+    title = _link_text(item.title or item.entry.title) or item.entry.video_id
     parts.append(f"[{title}]({item.entry.url})")
     return "- " + " · ".join(parts)
 
@@ -515,9 +519,12 @@ class YouTubeWatcher:
         for channel in channels:
             group_order.setdefault(channel.group, len(group_order))
         entries.sort(key=lambda e: (group_order[by_id[e.channel_id].group], e.published))
+        # Prepare every video card first: its translation gives the digest its
+        # Chinese titles, and the cards are then ready to reply in the thread.
+        prepared = await asyncio.gather(*(self._prepare(e, gate) for e in entries))
         items = [
-            DigestItem(by_id[e.channel_id], e, state.cached_subscribers(e.channel_id))
-            for e in entries
+            DigestItem(by_id[e.channel_id], e, state.cached_subscribers(e.channel_id), title)
+            for e, (title, _) in zip(entries, prepared, strict=True)
         ]
 
         stamp = format_beijing(now, "%m-%d %H:%M")
@@ -543,12 +550,8 @@ class YouTubeWatcher:
 
         root = digest_ids[0]
         failed = 0
-        for item in items:
-            try:
-                async with gate:
-                    _, card_json, _ = await self._preparer.prepare_link_card(item.entry.url)
-            except Exception:
-                logger.exception("youtube card preparation failed: video=%s", item.entry.video_id)
+        for item, (_, card_json) in zip(items, prepared, strict=True):
+            if not card_json:
                 failed += 1
                 continue
             sent = (
@@ -563,6 +566,16 @@ class YouTubeWatcher:
             "youtube video cards sent: ok=%d failed=%d root=%s", len(items) - failed, failed, root
         )
         return len(items)
+
+    async def _prepare(self, entry: FeedEntry, gate: asyncio.Semaphore) -> tuple[str, str]:
+        """(Chinese title or "", card JSON or "") for one video."""
+        try:
+            async with gate:
+                meta, card_json, _ = await self._preparer.prepare_link_card(entry.url)
+        except Exception:
+            logger.exception("youtube card preparation failed: video=%s", entry.video_id)
+            return "", ""
+        return meta.translated_title.strip(), card_json
 
     async def check_once(self) -> int:
         """Poll once and, when a digest is due, send it. Return how many videos

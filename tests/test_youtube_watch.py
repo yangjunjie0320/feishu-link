@@ -97,11 +97,20 @@ def write_channels(path: Path) -> None:
 class FakePreparer:
     def __init__(self) -> None:
         self.urls: list[str] = []
+        self.translations: dict[str, str] = {}
+        self.broken: set[str] = set()
 
     async def prepare_link_card(self, url: str) -> tuple[LinkMetadata, str, bool]:
         self.urls.append(url)
         video_id = url.rstrip("/").rsplit("/", 1)[-1].rsplit("=", 1)[-1]
-        meta = LinkMetadata(source_url=url, title=f"title {video_id}", platform="youtube")
+        if video_id in self.broken:
+            raise RuntimeError("parse failed")
+        meta = LinkMetadata(
+            source_url=url,
+            title=f"title {video_id}",
+            translated_title=self.translations.get(video_id, ""),
+            platform="youtube",
+        )
         return meta, json.dumps({"card": video_id}), True
 
 
@@ -556,3 +565,32 @@ async def test_one_failing_feed_does_not_block_others(setup) -> None:
 
     assert await watcher.check_once() == 1
     assert len(sender.replies) == 1
+
+
+@respx.mock
+async def test_digest_uses_chinese_titles_and_falls_back_to_original(setup) -> None:
+    _, watcher, preparer, sender = setup
+    await seed(watcher)
+    preparer.translations = {"a2": "这辆 400 马力的电动拖车"}
+    preparer.broken = {"b2"}
+
+    mock_feeds(
+        [("a2", "This 400 HP Electric Trailer", 0.5, False), ("a1", "A1", 1, False)],
+        [("b2", "Kilowatt Half Hour", 0.2, False), ("b1", "B1", 1, False)],
+    )
+    mock_watch("a2")
+    mock_watch("b2")
+    mock_subscribers()
+
+    assert await watcher.check_once() == 2
+
+    lines = digest_lines(sender.digests[0])
+    assert lines["中国汽车 · 1 条"][0].endswith(
+        "[这辆 400 马力的电动拖车](https://www.youtube.com/watch?v=a2)"
+    )
+    assert "This 400 HP" not in sender.digests[0]
+    # Preparation failed: still listed under its original title, but no card.
+    assert lines["电车科技 · 1 条"][0].endswith(
+        "[Kilowatt Half Hour](https://www.youtube.com/watch?v=b2)"
+    )
+    assert sender.replies == [(json.dumps({"card": "a2"}), "om_digest")]
