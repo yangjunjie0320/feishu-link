@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 from contextlib import asynccontextmanager
@@ -648,3 +649,92 @@ def test_chrome_cookies_are_written_with_unix_expiry(tmp_path) -> None:
     cookie_refresh.write_netscape([converted, {**converted, "name": "ct0"}], str(target))
     # Expiring within a day: the expiry-based staleness check fires again.
     assert cookie_is_stale(str(target), "x", stale_before_seconds=86400)
+
+
+def _chrome_settings(tmp_path) -> Settings:
+    return Settings(
+        cookie_refresh_enabled=True,
+        cookie_refresh_source="chrome",
+        cookie_refresh_platforms=["x"],
+        platform_cookie_files={"x": str(tmp_path / "x.txt")},
+    )
+
+
+async def _settle() -> None:
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+
+async def test_listener_hears_a_missing_chrome_login(monkeypatch, tmp_path) -> None:
+    cookie_refresh._last_force.clear()
+    outcomes: list[cookie_refresh.RefreshOutcome] = []
+
+    async def listener(outcome):
+        outcomes.append(outcome)
+
+    monkeypatch.setattr(
+        cookie_refresh,
+        "_extract_chrome_cookies_sync",
+        lambda profile: [_playwright_cookie("guest_id", "g", -1, domain=".x.com")],
+    )
+    cookie_refresh.set_refresh_listener(listener)
+    try:
+        assert await force_refresh("x", _chrome_settings(tmp_path)) is False
+        await _settle()
+    finally:
+        cookie_refresh.set_refresh_listener(None)
+
+    (outcome,) = outcomes
+    assert outcome.platform == "x"
+    assert not outcome.ok
+    assert outcome.login_missing
+    assert outcome.reason == "Chrome 里没有登录态（缺少 auth_token、ct0）"
+    assert outcome.site_url == "https://x.com/home"
+
+
+async def test_listener_hears_extraction_errors_and_success(monkeypatch, tmp_path) -> None:
+    outcomes: list[cookie_refresh.RefreshOutcome] = []
+
+    async def listener(outcome):
+        outcomes.append(outcome)
+
+    def broken(profile):
+        raise RuntimeError("keychain locked")
+
+    future = time.time() + 30 * 86400
+    good = [
+        _playwright_cookie("auth_token", "a", future, domain=".x.com"),
+        _playwright_cookie("ct0", "c", future, domain=".x.com"),
+    ]
+    cookie_refresh.set_refresh_listener(listener)
+    try:
+        cookie_refresh._last_force.clear()
+        monkeypatch.setattr(cookie_refresh, "_extract_chrome_cookies_sync", broken)
+        assert await force_refresh("x", _chrome_settings(tmp_path)) is False
+        await _settle()
+        cookie_refresh._last_force.clear()
+        monkeypatch.setattr(cookie_refresh, "_extract_chrome_cookies_sync", lambda p: good)
+        assert await force_refresh("x", _chrome_settings(tmp_path)) is True
+        await _settle()
+    finally:
+        cookie_refresh.set_refresh_listener(None)
+
+    assert [(o.ok, o.login_missing, o.reason) for o in outcomes] == [
+        (False, False, "读取 Chrome cookie 失败：keychain locked"),
+        (True, False, ""),
+    ]
+
+
+async def test_listener_errors_do_not_break_refresh(monkeypatch, tmp_path) -> None:
+    cookie_refresh._last_force.clear()
+
+    async def listener(outcome):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cookie_refresh, "_extract_chrome_cookies_sync", lambda p: [])
+    cookie_refresh.set_refresh_listener(listener)
+    try:
+        assert await force_refresh("x", _chrome_settings(tmp_path)) is False
+        await _settle()
+    finally:
+        cookie_refresh.set_refresh_listener(None)

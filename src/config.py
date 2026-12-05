@@ -78,6 +78,17 @@ class Settings(BaseSettings):
     cookie_refresh_max_age_seconds: int = 43200
     # Cooldown for the reactive (failure-driven) refresh path.
     cookie_refresh_reactive_cooldown_seconds: int = 60
+    # Alert a chat when cookie refresh keeps failing (e.g. Chrome logged out).
+    cookie_alert_enabled: bool = False
+    cookie_alert_chat_id: str = ""  # empty falls back to the net monitor chat chain
+    # A missing login alerts at once; other failures (timeouts, keychain) only
+    # after this many consecutive failures.
+    cookie_alert_after_failures: int = Field(default=3, ge=1)
+    cookie_alert_repeat_hours: float = Field(default=24.0, gt=0)
+    # Refresh is lazy (only when a platform is used), so a logged-out platform
+    # nobody links to would never be noticed; also check every platform on start
+    # and then every this many hours. 0 disables the active check.
+    cookie_alert_check_interval_hours: float = Field(default=24.0, ge=0)
 
     # Bitable archive: append one row per successfully sent link card.
     bitable_enabled: bool = False

@@ -5,6 +5,7 @@ import logging
 import os
 import tempfile
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
@@ -74,16 +75,71 @@ _last_force: dict[str, float] = {}
 _refresh_tasks: dict[str, asyncio.Task[bool]] = {}
 
 
+@dataclass(frozen=True)
+class RefreshOutcome:
+    """Result of one shared refresh, reported to the refresh listener."""
+
+    platform: str
+    ok: bool
+    reason: str = ""
+    # The source has no logged-in session: retrying cannot fix it, a human
+    # has to log in again.
+    login_missing: bool = False
+    site_url: str = ""
+
+
+RefreshListener = Callable[[RefreshOutcome], Awaitable[None]]
+_listener: RefreshListener | None = None
+_listener_tasks: set[asyncio.Task[None]] = set()
+# Why the latest refresh of a platform failed: (reason, login_missing).
+_failures: dict[str, tuple[str, bool]] = {}
+
+
+def set_refresh_listener(listener: RefreshListener | None) -> None:
+    """Receive every runtime refresh outcome (ensure_fresh / force paths)."""
+    global _listener
+    _listener = listener
+
+
+def _fail(platform: str, reason: str, *, login_missing: bool = False) -> bool:
+    _failures[platform] = (reason, login_missing)
+    return False
+
+
+async def _deliver(listener: RefreshListener, outcome: RefreshOutcome) -> None:
+    try:
+        await listener(outcome)
+    except Exception:
+        logger.exception("cookie refresh listener failed: platform=%s", outcome.platform)
+
+
+def _notify(platform: str, ok: bool) -> None:
+    reason, login_missing = ("", False) if ok else _failures.get(platform, ("未知原因", False))
+    _failures.pop(platform, None)
+    if _listener is None:
+        return
+    profile = _PROFILES.get(platform)
+    outcome = RefreshOutcome(
+        platform, ok, reason, login_missing, profile.site_url if profile else ""
+    )
+    task = asyncio.create_task(_deliver(_listener, outcome))
+    _listener_tasks.add(task)
+    task.add_done_callback(_listener_tasks.discard)
+
+
 async def _shared_refresh(platform: str, settings: Settings, target: str) -> bool:
     task = _refresh_tasks.get(platform)
     if task is None:
         async def run() -> bool:
+            _failures.pop(platform, None)
             try:
                 async with asyncio.timeout(min(settings.cookie_refresh_browser_timeout, 10.0)):
-                    return await refresh_cookies(platform, settings, target=target)
+                    ok = await refresh_cookies(platform, settings, target=target)
             except TimeoutError:
                 logger.warning("Cookie refresh timed out: platform=%s", platform)
-                return False
+                ok = _fail(platform, "刷新超时")
+            _notify(platform, ok)
+            return ok
 
         task = asyncio.create_task(run())
         _refresh_tasks[platform] = task
@@ -290,7 +346,7 @@ async def _refresh_from_chrome(
         )
     except Exception as exc:
         logger.warning("Chrome cookie extraction for %s failed: %s", platform, exc)
-        return False
+        return _fail(platform, f"读取 Chrome cookie 失败：{exc}")
 
     cookies = _platform_cookies(raw, profile)
     if not _has_required_cookies(cookies, profile):
@@ -299,7 +355,12 @@ async def _refresh_from_chrome(
             platform,
             profile.site_url,
         )
-        return False
+        missing = sorted(profile.required_names - {str(c.get("name", "")) for c in cookies})
+        return _fail(
+            platform,
+            f"Chrome 里没有登录态（缺少 {'、'.join(missing)}）",
+            login_missing=True,
+        )
 
     write_netscape(cookies, target)
     logger.info("Refreshed %d cookies for %s from Chrome -> %s", len(cookies), platform, target)
@@ -316,12 +377,12 @@ async def refresh_cookies(
     profile = _PROFILES.get(platform)
     if profile is None:
         logger.warning("No cookie-refresh profile for platform %s", platform)
-        return False
+        return _fail(platform, "没有该平台的刷新配置")
 
     if target is None:
         target = _resolve_target(platform, settings)
     if not target:
-        return False
+        return _fail(platform, "没有可写入的 cookie 文件")
 
     if settings.cookie_refresh_source == "chrome":
         return await _refresh_from_chrome(platform, profile, settings, target)
@@ -349,10 +410,10 @@ async def refresh_cookies(
             cookies = _platform_cookies(await context.cookies(), profile)
     except BrowserUnavailableError as exc:
         logger.warning("Cookie refresh for %s unavailable: %s", platform, exc)
-        return False
+        return _fail(platform, f"浏览器不可用：{exc}")
     except Exception as exc:
         logger.warning("Cookie refresh for %s failed: %s", platform, exc)
-        return False
+        return _fail(platform, f"刷新出错：{exc}")
 
     if not _has_required_cookies(cookies, profile):
         logger.warning(
@@ -361,7 +422,11 @@ async def refresh_cookies(
             platform,
             platform,
         )
-        return False
+        return _fail(
+            platform,
+            f"浏览器配置里没有登录态，需要运行 --browser-login {platform}",
+            login_missing=True,
+        )
 
     write_netscape(cookies, target)
     logger.info("Refreshed %d cookies for %s -> %s", len(cookies), platform, target)

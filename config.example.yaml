@@ -209,6 +209,14 @@ cookie_refresh_stale_before_seconds: 86400   # refresh if expiring within 1 day
 cookie_refresh_min_interval_seconds: 600     # in-process throttle per platform
 cookie_refresh_max_age_seconds: 43200        # also refresh if cookie file older than 12h (0 disables)
 cookie_refresh_reactive_cooldown_seconds: 60 # cooldown for failure-driven refresh
+# Alert a chat when cookie refresh keeps failing (e.g. the host's Chrome logged
+# out). A missing login alerts at once, other failures after N in a row; one
+# card per outage, a reminder every repeat_hours, a green card on recovery.
+cookie_alert_enabled: false
+cookie_alert_chat_id: ""                     # empty: net_monitor_chat_id -> report -> archive
+cookie_alert_after_failures: 3
+cookie_alert_repeat_hours: 24
+cookie_alert_check_interval_hours: 24        # also check every platform on start and then (0 disables)
 
 # Optional title translation. Only non-Chinese titles are translated.
 title_translation_enabled: false

@@ -7,9 +7,10 @@ import sys
 
 import lark_oapi as lark
 
-from src import log
+from src import cookie_refresh, log
 from src.archive_store import BitableArchive, ChatDirectory
 from src.config import Settings
+from src.cookie_alert import CookieAlerter
 from src.daily_report import DailyReporter
 from src.listener import LarkEventListener, ListenerEvent
 from src.net_monitor import NetMonitor
@@ -59,6 +60,13 @@ async def _run(settings: Settings) -> None:
         )
         tasks.add(monitor_task)
         monitor_task.add_done_callback(tasks.discard)
+
+    if settings.cookie_alert_enabled and settings.cookie_refresh_enabled:
+        alerter = CookieAlerter(settings, CardSender(settings, lark_client))
+        cookie_refresh.set_refresh_listener(alerter.handle)
+        alert_task = asyncio.create_task(alerter.run())
+        tasks.add(alert_task)
+        alert_task.add_done_callback(tasks.discard)
 
     if settings.youtube_watch_enabled:
         watch_task = asyncio.create_task(
