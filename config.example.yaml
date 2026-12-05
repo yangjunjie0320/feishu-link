@@ -35,9 +35,19 @@ net_monitor_proxy_url: "http://127.0.0.1:7897"
 net_monitor_controller_url: ""   # empty discovers it from the core's -ext-ctl flag
 net_monitor_selector_group: "TgfishAPP"
 net_monitor_candidate_group: "自动选择"
-net_monitor_allowed_node_keywords: ["新加坡", "台湾", "日本"]
-# Exclusions override region keywords; these exclude Hong Kong and 5x residential nodes.
-net_monitor_excluded_node_patterns: ["(?i)香港|🇭🇰|\\b(?:HK|HKG|Hong[\\s-]*Kong)\\b","家宽.*(?<![\\d.])5\\s*倍率|(?<![\\d.])5\\s*倍率.*家宽"]
+net_monitor_allowed_node_keywords: ["新加坡", "台湾", "日本", "香港 04 家宽", "香港 05 家宽"]
+# Exclusions override region keywords; these exclude 5x residential nodes.
+net_monitor_excluded_node_patterns: ["家宽.*(?<![\\d.])5\\s*倍率|(?<![\\d.])5\\s*倍率.*家宽"]
+# Preferred nodes are tried first and migrated to while healthy.
+net_monitor_preferred_node_patterns: ["家宽"]
+# Optional; any HTTP answer passes. Empty by default.
+net_monitor_required_urls: []
+# Parser endpoints behind the proxy; diagnostic only, never trigger a switch.
+net_monitor_deep_urls:
+  - https://www.instagram.com/reel/DalPD_uNXLJ/
+  - https://www.youtube.com/watch?v=-l28H03fnKk
+  - https://x.com/Saccc_c/status/2082026141620346915
+  - https://www.tiktok.com/@bmwfann.1/video/7678386323341708575
 net_monitor_chat_id: ""          # empty falls back to report_chat_id, then archive_chat_id
 
 # Optional: YouTube Data API v3 key (for duration + channel info)
