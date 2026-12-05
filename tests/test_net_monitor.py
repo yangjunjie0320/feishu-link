@@ -17,7 +17,7 @@ from src.net_monitor import (
     ProbeRound,
 )
 
-ANTHROPIC = "https://api.anthropic.com/v1/models"
+REQUIRED = "https://www.google.com/generate_204"
 OPTIONAL = ["https://www.youtube.com/generate_204", "https://www.instagram.com/", "https://x.com/"]
 FEISHU = "https://open.feishu.cn"
 DEEP = [
@@ -81,9 +81,9 @@ class Network:
         if not via_proxy:
             return ProbeResult(url, 200 if self.feishu_up else None, "ConnectTimeout", 5)
         if self.controller.current_mode == "direct":
-            return ProbeResult(url, 403 if url == ANTHROPIC else None, "ConnectTimeout", 10000)
+            return ProbeResult(url, None, "ConnectTimeout", 10000)
         if self.controller.now in self.good_nodes:
-            return ProbeResult(url, 401 if url == ANTHROPIC else 200, "", 100)
+            return ProbeResult(url, 200, "", 100)
         return ProbeResult(url, None, "ConnectTimeout", 10000)
 
 
@@ -91,7 +91,7 @@ def settings() -> Settings:
     return Settings(
         net_monitor_enabled=True,
         net_monitor_chat_id="oc_monitor",
-        net_monitor_required_urls=[ANTHROPIC],
+        net_monitor_required_urls=[REQUIRED],
         net_monitor_optional_urls=OPTIONAL,
         net_monitor_deep_urls=DEEP,
         net_monitor_feishu_url=FEISHU,
@@ -156,14 +156,14 @@ async def test_switch_card_is_orange_with_before_after_table() -> None:
     body, panel = card["body"]["elements"]
     content = body["content"]
     assert content.startswith("**出口已从「台湾 01」切换到「日本 01」**")
-    assert "**原因**\u3000Anthropic 不通（超时）" in content
+    assert "**原因**\u3000www.google.com 不通（超时）" in content
     assert "**已跳过**\u3000新加坡 01" in content
     assert "| 目标 | 切换前 | 切换后 |" in content
-    assert "| Anthropic | 失败 超时 | 正常 100ms |" in content
-    assert "api.anthropic.com" not in content
+    assert "| www.google.com | 失败 超时 | 正常 100ms |" in content
+    assert "www.instagram.com" not in content
     assert panel["tag"] == "collapsible_panel"
     assert panel["expanded"] is False
-    assert "api.anthropic.com" in panel["elements"][0]["content"]
+    assert "www.instagram.com" in panel["elements"][0]["content"]
 
 
 async def test_outage_and_recovery_cards_are_red_then_green() -> None:
@@ -183,7 +183,7 @@ async def test_outage_and_recovery_cards_are_red_then_green() -> None:
 
 def test_probe_cells_use_short_names_and_status_words() -> None:
     probes = ProbeRound(
-        [ProbeResult(ANTHROPIC, 403, "", 686)],
+        [ProbeResult(REQUIRED, None, "ConnectTimeout", 10000)],
         [
             ProbeResult(OPTIONAL[0], 204, "", 455),
             ProbeResult(OPTIONAL[1], None, "ReadTimeout", 10000),
@@ -192,12 +192,12 @@ def test_probe_cells_use_short_names_and_status_words() -> None:
     )
 
     assert probes.cells() == [
-        ("Anthropic", "失败 403"),
+        ("www.google.com", "失败 超时"),
         ("YouTube", "正常 455ms"),
         ("Instagram", "失败 超时"),
         ("X", "正常 701ms"),
     ]
-    assert probes.failure_reason() == "Anthropic 返回 403（该地区被拒）"
+    assert probes.failure_reason() == "www.google.com 不通（超时）"
 
 
 async def test_failed_node_is_rechecked_then_switched_past_bad_candidates() -> None:
@@ -287,14 +287,24 @@ async def test_controller_down_and_probes_failing_alerts() -> None:
 
 
 def test_probe_round_rules() -> None:
-    ok = ProbeResult(ANTHROPIC, 401, "", 1)
-    blocked = ProbeResult(ANTHROPIC, 403, "", 1)
+    ok = ProbeResult(REQUIRED, 401, "", 1)
+    blocked = ProbeResult(REQUIRED, None, "ConnectTimeout", 1)
     up = ProbeResult(OPTIONAL[0], 204, "", 1)
     down = ProbeResult(OPTIONAL[1], None, "ConnectTimeout", 1)
 
     assert ProbeRound([ok], [up, up, down]).healthy()
     assert not ProbeRound([blocked], [up, up, up]).healthy()
     assert not ProbeRound([ok], [up, down, down]).healthy()
+
+
+def test_empty_required_judges_by_optional_majority() -> None:
+    up = ProbeResult(OPTIONAL[0], 204, "", 1)
+    down = ProbeResult(OPTIONAL[1], None, "ConnectTimeout", 1)
+
+    assert Settings().net_monitor_required_urls == []
+    assert ProbeRound([], [up, up, down]).healthy()
+    assert not ProbeRound([], [up, down, down]).healthy()
+    assert ProbeRound([], [up, down, down]).failure_reason().endswith("不通")
 
 
 @respx.mock
@@ -414,7 +424,7 @@ async def test_deep_probes_probe_all_each_round() -> None:
         await monitor.check_once()
 
     assert deep_calls(network) == DEEP * 5
-    # feishu + anthropic + 3 optional + 4 deep per round.
+    # feishu + required + 3 optional + 4 deep per round.
     assert network.calls == 5 * 9
     sender.send_to_chat.assert_not_awaited()
 
@@ -447,7 +457,7 @@ async def test_switch_attempts_probe_all_deep_urls() -> None:
 
 def test_deep_results_any_http_status_is_reachable() -> None:
     probes = ProbeRound(
-        [ProbeResult(ANTHROPIC, 401, "", 800)],
+        [ProbeResult(REQUIRED, 401, "", 800)],
         [],
         [ProbeResult(DEEP[1], 404, "", 300)],
     )
@@ -458,7 +468,7 @@ def test_deep_results_any_http_status_is_reachable() -> None:
     assert ProbeResult(DEEP[2], 200, "", 1).deep_label() == "YouTube watch"
     assert ProbeResult(DEEP[3], 200, "", 1).deep_label() == "X status"
     timed_out = ProbeResult(DEEP[0], None, "ReadTimeout", 1)
-    assert ProbeRound([ProbeResult(ANTHROPIC, 401, "", 1)], [], [timed_out]).deep_down() == [
+    assert ProbeRound([ProbeResult(REQUIRED, 401, "", 1)], [], [timed_out]).deep_down() == [
         timed_out
     ]
 

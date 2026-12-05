@@ -28,7 +28,6 @@ _MAX_GROUP_DEPTH = 5
 _FIELD_GAP = "\u3000"
 # Short names for the probe table; unknown hosts are shown as-is.
 _TARGET_LABELS = {
-    "api.anthropic.com": "Anthropic",
     "www.youtube.com": "YouTube",
     "youtube.com": "YouTube",
     "www.instagram.com": "Instagram",
@@ -66,11 +65,6 @@ class ProbeResult:
     def reachable(self) -> bool:
         return self.status is not None
 
-    def passes_required(self) -> bool:
-        # api.anthropic.com answers 403 to regions it does not serve; any other
-        # HTTP answer (401 without a key) proves the egress works for it.
-        return self.status is not None and self.status != 403
-
     def describe(self) -> str:
         host = httpx.URL(self.url).host
         if self.status is None:
@@ -91,11 +85,9 @@ class ProbeResult:
             return "连接失败"
         return "不通"
 
-    def cell(self, required: bool) -> str:
+    def cell(self) -> str:
         if self.status is None:
             return f"失败 {self.short_error()}"
-        if required and not self.passes_required():
-            return f"失败 {self.status}"
         return f"正常 {self.elapsed_ms}ms"
 
     def deep_label(self) -> str:
@@ -124,7 +116,7 @@ class ProbeRound:
     deep: list[ProbeResult] = field(default_factory=list)
 
     def healthy(self) -> bool:
-        if not all(result.passes_required() for result in self.required):
+        if not all(result.reachable() for result in self.required):
             return False
         if not self.optional:
             return True
@@ -138,8 +130,7 @@ class ProbeRound:
 
     def cells(self) -> list[tuple[str, str]]:
         return (
-            [(r.label(), r.cell(True)) for r in self.required]
-            + [(r.label(), r.cell(False)) for r in self.optional]
+            [(r.label(), r.cell()) for r in [*self.required, *self.optional]]
             + [(f"深探测·{r.deep_label()}", r.deep_cell()) for r in self.deep]
         )
 
@@ -153,8 +144,6 @@ class ProbeRound:
         for result in self.required:
             if result.status is None:
                 return f"{result.label()} 不通（{result.short_error()}）"
-            if not result.passes_required():
-                return f"{result.label()} 返回 {result.status}（该地区被拒）"
         down = [result.label() for result in self.optional if not result.reachable()]
         if down:
             return f"{'、'.join(down)} 不通"
@@ -404,7 +393,7 @@ class NetMonitor:
         except ControllerUnavailableError as e:
             restored, error = False, str(e)
 
-        impact = "所有流量绕过节点直连，X / YouTube / Instagram / Anthropic 都会不通"
+        impact = "所有流量绕过节点直连，X / YouTube / Instagram / TikTok 都会不通"
         if restored:
             logger.warning("net monitor: core mode was %s, restored to %s", current, expected)
             await self._notify(

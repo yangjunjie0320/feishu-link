@@ -113,9 +113,8 @@ class Settings(BaseSettings):
     # The core must run in this mode; anything else (e.g. "direct" after a
     # TgfishVPN restart) bypasses every node and is patched back. Empty disables.
     net_monitor_expected_mode: str = "rule"
-    # Must all pass through the proxy; api.anthropic.com answers 403 to regions
-    # it does not serve, which is exactly the node failure Opus cares about.
-    net_monitor_required_urls: list[str] = ["https://api.anthropic.com/v1/models"]
+    # Optional targets that must all answer through the proxy; any HTTP status passes.
+    net_monitor_required_urls: list[str] = []
     # At least half must answer, so one site's own outage does not churn nodes.
     net_monitor_optional_urls: list[str] = [
         "https://www.youtube.com/generate_204",
@@ -128,8 +127,7 @@ class Settings(BaseSettings):
     net_monitor_deep_urls: list[str] = [
         "https://www.instagram.com/reel/DalPD_uNXLJ/",
         "https://www.youtube.com/watch?v=-l28H03fnKk",
-        "https://x.com/saccc_c/status/2082026141620346915",
-        "https://www.bilibili.com/video/BV1h1cDzmEf1/",
+        "https://x.com/Saccc_c/status/2082026141620346915",
         "https://www.tiktok.com/@bmwfann.1/video/7678386323341708575",
     ]
     net_monitor_feishu_url: str = "https://open.feishu.cn"
