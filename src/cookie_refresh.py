@@ -234,6 +234,28 @@ def _has_required_cookies(
     return profile.required_names <= {str(c.get("name", "")) for c in cookies}
 
 
+# Seconds between the Windows/WebKit epoch (1601-01-01) and the Unix epoch.
+_WEBKIT_EPOCH_OFFSET = 11_644_473_600
+# Unix seconds stay near 2e9 for centuries; Chrome's microseconds-since-1601
+# values are around 1.3e16, so anything above this is the Chrome format.
+_WEBKIT_EXPIRY_MIN = 10**14
+
+
+def unix_expiry(expires: float | None) -> int:
+    """Unix-second expiry for a browser cookie, -1 for a session cookie.
+
+    yt-dlp's Chrome extraction passes Chrome's raw ``expires_utc``
+    (microseconds since 1601) through as ``cookie.expires``; written as-is the
+    cookie looks valid until the year 400 million, so the expiry-based
+    staleness check never fires.
+    """
+    if not expires or expires <= 0:
+        return -1
+    if expires > _WEBKIT_EXPIRY_MIN:
+        return int(expires / 1_000_000 - _WEBKIT_EPOCH_OFFSET)
+    return int(expires)
+
+
 def _cookiejar_cookie_to_dict(cookie: Any) -> dict[str, Any]:
     rest = getattr(cookie, "_rest", None) or {}
     http_only = any(str(key).lower() == "httponly" for key in rest)
@@ -243,7 +265,7 @@ def _cookiejar_cookie_to_dict(cookie: Any) -> dict[str, Any]:
         "value": cookie.value or "",
         "path": cookie.path or "/",
         "secure": bool(cookie.secure),
-        "expires": cookie.expires if cookie.expires else -1,
+        "expires": unix_expiry(cookie.expires),
         "httpOnly": http_only,
     }
 
