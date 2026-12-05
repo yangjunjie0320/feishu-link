@@ -52,9 +52,26 @@ _MAX_WIRE_BYTES = 24 * 1024
 # videoDetails (the page's own video) holds these flags; related videos carry
 # their own copies later in the page, so only this window is searched.
 _DETAILS_WINDOW = 30_000
-# The channel header's metadata row, e.g. "content":"8.03M subscribers".
-_SUBSCRIBERS_RE = re.compile(r'"content":"([\d.,]+)\s*([KMB]?) subscribers?"')
-_SUFFIX = {"": 1, "K": 1_000, "M": 1_000_000, "B": 1_000_000_000}
+# The channel's own header is the last pageHeaderViewModel in the page;
+# featured and related channels, with their own subscriber counts, come
+# earlier. Only a short window after it is searched.
+_HEADER_MARKER = '"pageHeaderViewModel"'
+_HEADER_WINDOW = 20_000
+# e.g. "accessibilityLabel":"4.18 million subscribers, ..." or "38 thousand subscribers"
+_SUBSCRIBERS_LABEL_RE = re.compile(
+    r'"accessibilityLabel":"([\d.,]+)\s*(thousand|million|billion)?\s*subscribers?\b'
+)
+# e.g. "content":"8.03M subscribers"
+_SUBSCRIBERS_SHORT_RE = re.compile(r'"content":"([\d.,]+)\s*([KMB]?) subscribers?"')
+_MULTIPLIER = {
+    "": 1,
+    "K": 1_000,
+    "M": 1_000_000,
+    "B": 1_000_000_000,
+    "thousand": 1_000,
+    "million": 1_000_000,
+    "billion": 1_000_000_000,
+}
 
 
 @dataclass(frozen=True)
@@ -159,11 +176,16 @@ def live_flags(page: str, video_id: str) -> tuple[bool, bool] | None:
 
 
 def parse_subscribers(page: str) -> int | None:
-    match = _SUBSCRIBERS_RE.search(page)
+    """Subscriber count from the channel's own page header, or None."""
+    start = page.rfind(_HEADER_MARKER)
+    if start < 0:
+        return None
+    window = page[start : start + _HEADER_WINDOW]
+    match = _SUBSCRIBERS_LABEL_RE.search(window) or _SUBSCRIBERS_SHORT_RE.search(window)
     if not match:
         return None
     number = float(match.group(1).replace(",", ""))
-    return round(number * _SUFFIX[match.group(2)])
+    return round(number * _MULTIPLIER[match.group(2) or ""])
 
 
 def format_count_cn(count: int) -> str:

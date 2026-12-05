@@ -61,8 +61,22 @@ def watch_page(video_id: str, *, live: bool = False, upcoming: bool = False) -> 
     return details + "}" + " " * 40_000 + '"isUpcoming":true,"isLiveContent":true'
 
 
+_WORDS = {"K": "thousand", "M": "million", "B": "billion"}
+
+
 def channel_page(subscribers: str) -> str:
-    return f'..."metadataParts":[{{"text":{{"content":"{subscribers} subscribers"}}}}]...'
+    """A featured channel's count comes first; the channel's own header, the
+    last pageHeaderViewModel, carries the spelled-out accessibility label."""
+    number, suffix = (subscribers[:-1], subscribers[-1]) if subscribers[-1] in _WORDS else (
+        subscribers, ""
+    )
+    label = f"{number} {_WORDS[suffix]}" if suffix else number
+    featured = '"subtitle":{"content":"@other • 99M subscribers"},"label":"999 million subscribers"'
+    return (
+        f'"pageHeaderViewModel":{{}}...{featured}...'
+        '"pageHeaderViewModel":{"metadata":{'
+        f'"accessibilityLabel":"{label} subscribers, 12 videos"'
+    )
 
 
 def write_channels(path: Path) -> None:
@@ -217,6 +231,16 @@ def test_parse_subscribers(text: str, count: int) -> None:
 
 def test_parse_subscribers_missing() -> None:
     assert parse_subscribers("<html></html>") is None
+    assert parse_subscribers('"content":"8.03M subscribers"') is None  # no header
+
+
+def test_parse_subscribers_falls_back_to_short_form_in_header() -> None:
+    page = '"pageHeaderViewModel":{"metadataParts":[{"text":{"content":"8.03M subscribers"}}]}'
+    assert parse_subscribers(page) == 8_030_000
+
+
+def test_parse_subscribers_ignores_channels_listed_before_the_header() -> None:
+    assert parse_subscribers(channel_page("38K")) == 38_000
 
 
 @pytest.mark.parametrize(
