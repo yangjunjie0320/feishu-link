@@ -29,6 +29,7 @@ _FIELD_GAP = "\u3000"
 # Short names for the probe table; unknown hosts are shown as-is.
 _TARGET_LABELS = {
     "www.youtube.com": "YouTube",
+    "i.ytimg.com": "YouTube 封面",
     "youtube.com": "YouTube",
     "www.instagram.com": "Instagram",
     "instagram.com": "Instagram",
@@ -41,6 +42,7 @@ _TARGET_LABELS = {
 }
 # Path markers naming the parser endpoint a deep probe stands in for.
 _DEEP_PATH_KINDS = (
+    ("/feeds/", "RSS"),
     ("/reel/", "reel"),
     ("/p/", "post"),
     ("/api/", "API"),

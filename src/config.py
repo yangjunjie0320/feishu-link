@@ -138,6 +138,8 @@ class Settings(BaseSettings):
     net_monitor_deep_urls: list[str] = [
         "https://www.instagram.com/reel/DalPD_uNXLJ/",
         "https://www.youtube.com/watch?v=-l28H03fnKk",
+        # The YouTube watcher's feed endpoint (CNBC's channel).
+        "https://www.youtube.com/feeds/videos.xml?channel_id=UCvJJ_dzjViJCoLf5uKUTwoA",
         "https://x.com/Saccc_c/status/2082026141620346915",
         "https://www.tiktok.com/@bmwfann.1/video/7678386323341708575",
     ]

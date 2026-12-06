@@ -467,6 +467,11 @@ def test_deep_results_any_http_status_is_reachable() -> None:
     assert probes.summary().endswith("；深探测 Instagram API HTTP 404 300ms")
     assert ProbeResult(DEEP[2], 200, "", 1).deep_label() == "YouTube watch"
     assert ProbeResult(DEEP[3], 200, "", 1).deep_label() == "X status"
+    feed = "https://www.youtube.com/feeds/videos.xml?channel_id=UCvJJ_dzjViJCoLf5uKUTwoA"
+    assert ProbeResult(feed, 200, "", 1).deep_label() == "YouTube RSS"
+    cover = ProbeResult("https://i.ytimg.com/vi/x/hqdefault.jpg", None, "ConnectError", 1)
+    assert cover.label() == "YouTube 封面"
+    assert not ProbeRound([cover], [], []).healthy()
     timed_out = ProbeResult(DEEP[0], None, "ReadTimeout", 1)
     assert ProbeRound([ProbeResult(REQUIRED, 401, "", 1)], [], [timed_out]).deep_down() == [
         timed_out
