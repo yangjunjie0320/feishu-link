@@ -159,6 +159,13 @@ class Settings(BaseSettings):
     # Polls only queue; the digest goes out once per interval slot (60 = on the hour).
     youtube_watch_digest_interval_minutes: int = Field(default=60, ge=1)
     youtube_watch_subscriber_ttl_hours: float = Field(default=24.0, gt=0)
+    # Polls are clock-aligned this many seconds early, so the poll before each
+    # digest boundary has time to prepare the cards and send exactly on it.
+    youtube_watch_digest_lead_seconds: float = Field(default=180.0, ge=0)
+    # Upper bound for fetching every feed in one round; a hung round counts as failed.
+    youtube_watch_poll_timeout_seconds: float = Field(default=300.0, gt=0)
+    # Alert the net monitor chat after this many rounds with >=90% feeds failing.
+    youtube_watch_alert_after_rounds: int = Field(default=3, ge=1)
     youtube_watch_feed_timeout: float = Field(default=20.0, gt=0)
 
     link_allowlist: list[str] = []

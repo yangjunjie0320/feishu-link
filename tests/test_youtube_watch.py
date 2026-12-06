@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,7 +10,7 @@ import respx
 from src.card import card_message_wire_size
 from src.config import Settings
 from src.parsers.base import LinkMetadata
-from src.time_utils import now_utc
+from src.time_utils import format_beijing, now_utc
 from src.youtube_watch import (
     DigestItem,
     FeedEntry,
@@ -23,6 +24,8 @@ from src.youtube_watch import (
     load_channels,
     parse_feed,
     parse_subscribers,
+    seconds_until_tick,
+    upcoming_boundary,
 )
 
 FEED = "https://www.youtube.com/feeds/videos.xml"
@@ -119,6 +122,7 @@ class FakeSender:
         self.digest_id = digest_id
         self.digests: list[str] = []
         self.replies: list[tuple[str, str]] = []
+        self.notices: list[tuple[dict, str]] = []
 
     async def send_to_chat_returning_id(self, card_json: str, chat_id: str) -> str | None:
         assert chat_id == "oc_watch"
@@ -131,7 +135,11 @@ class FakeSender:
         return True
 
     async def send_to_chat(self, card_json: str, chat_id: str) -> bool:
+        self.notices.append((json.loads(card_json), chat_id))
         return True
+
+    def notice_titles(self) -> list[str]:
+        return [card["header"]["title"]["content"] for card, _ in self.notices]
 
 
 @pytest.fixture
@@ -144,11 +152,19 @@ def setup(tmp_path: Path):
         report_chat_id="oc_report",
         youtube_watch_channels_file=str(channels),
         youtube_watch_state_file=str(tmp_path / "state" / "youtube_watch.json"),
+        # No pre-boundary hold here: tests run at any wall-clock time.
+        youtube_watch_digest_lead_seconds=0,
     )
     preparer = FakePreparer()
     sender = FakeSender()
-    watcher = YouTubeWatcher(settings, preparer, sender, client=httpx.AsyncClient())  # type: ignore[arg-type]
+    watcher = YouTubeWatcher(
+        settings, preparer, sender, client=httpx.AsyncClient(), sleep=no_sleep  # type: ignore[arg-type]
+    )
     return settings, watcher, preparer, sender
+
+
+async def no_sleep(_: float) -> None:
+    return None
 
 
 def mock_feeds(a: list[tuple[str, str, float, bool]], b: list[tuple[str, str, float, bool]]):
@@ -594,3 +610,115 @@ async def test_digest_uses_chinese_titles_and_falls_back_to_original(setup) -> N
         "[Kilowatt Half Hour](https://www.youtube.com/watch?v=b2)"
     )
     assert sender.replies == [(json.dumps({"card": "a2"}), "om_digest")]
+
+
+# --- clock alignment -----------------------------------------------------------
+
+
+def test_seconds_until_tick_lands_lead_seconds_before_each_tick() -> None:
+    at = datetime(2026, 12, 6, 16, 56, 30, tzinfo=UTC)  # 00:56:30 Beijing
+    assert seconds_until_tick(at, 600, 180) == 30  # next poll 00:57:00
+    assert seconds_until_tick(at.replace(minute=57, second=0), 600, 180) == 600
+    assert seconds_until_tick(at, 600) == 210  # unshifted: 01:00:00
+
+
+def test_upcoming_boundary_only_inside_the_lead_window() -> None:
+    hour = datetime(2026, 12, 6, 17, 0, tzinfo=UTC)
+    assert upcoming_boundary(hour - timedelta(seconds=130), 60, 180) == hour
+    assert upcoming_boundary(hour - timedelta(minutes=10), 60, 180) is None
+    assert upcoming_boundary(hour - timedelta(seconds=130), 60, 0) is None
+
+
+@respx.mock
+async def test_poll_before_the_hour_holds_the_digest_until_the_hour(
+    setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, watcher, _, sender = setup
+    await seed(watcher)
+    settings.youtube_watch_digest_lead_seconds = 180
+    hour = datetime.fromtimestamp((now_utc().timestamp() // 3600 + 1) * 3600, tz=UTC)
+    fake_now = hour - timedelta(seconds=120)
+    monkeypatch.setattr("src.youtube_watch.now_utc", lambda: fake_now)
+    set_last_digest(settings, hour - timedelta(minutes=30))
+    waits: list[float] = []
+
+    async def record(seconds: float) -> None:
+        waits.append(seconds)
+
+    watcher._sleep = record
+    mock_feeds([("a2", "A2", 0.1, False), ("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
+    mock_watch("a2")
+    mock_subscribers()
+
+    assert await watcher.check_once() == 1
+
+    assert waits == [120.0]
+    title = json.loads(sender.digests[0])["header"]["title"]["content"]
+    assert title.endswith(format_beijing(hour, "%m-%d %H:%M"))
+    assert WatchState(settings.youtube_watch_state_file).last_digest == hour
+
+
+# --- round health --------------------------------------------------------------
+
+
+@respx.mock
+async def test_alerts_after_three_broken_rounds_then_recovers(setup) -> None:
+    _, watcher, _, sender = setup
+    await seed(watcher)
+
+    respx.get(FEED, params={"channel_id": CH_A}).mock(side_effect=httpx.PoolTimeout("pool"))
+    respx.get(FEED, params={"channel_id": CH_B}).mock(side_effect=httpx.ConnectError("down"))
+    for _ in range(2):
+        await watcher.check_once()
+    assert sender.notices == []
+    await watcher.check_once()
+    await watcher.check_once()
+
+    assert sender.notice_titles() == ["YouTube 提醒轮询失败"]
+    card, chat_id = sender.notices[0]
+    assert chat_id == "oc_report"
+    body = card["body"]["elements"][0]["content"]
+    assert "2/2 个频道失败" in body
+    assert "PoolTimeout 1" in body and "ConnectError 1" in body
+    assert "**连续失败**\u30003 轮" in body
+
+    mock_feeds([("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
+    await watcher.check_once()
+    assert sender.notice_titles() == ["YouTube 提醒轮询失败", "YouTube 提醒已恢复"]
+
+
+async def test_hung_poll_times_out_and_counts_as_broken(setup) -> None:
+    settings, watcher, _, sender = setup
+    settings.youtube_watch_poll_timeout_seconds = 0.01
+    settings.youtube_watch_alert_after_rounds = 1
+
+    async def hang(*args, **kwargs) -> int:
+        await asyncio.sleep(5)
+        return 0
+
+    watcher._poll = hang
+    assert await watcher.check_once() == 0
+    assert "轮询超时" in sender.notices[0][0]["body"]["elements"][0]["content"]
+
+
+@respx.mock
+async def test_each_round_uses_and_closes_a_fresh_client(setup) -> None:
+    settings, _, preparer, sender = setup
+    watcher = YouTubeWatcher(settings, preparer, sender, sleep=no_sleep)  # type: ignore[arg-type]
+    made: list[httpx.AsyncClient] = []
+    original = watcher._new_client
+
+    def tracking() -> httpx.AsyncClient:
+        client = original()
+        made.append(client)
+        return client
+
+    watcher._new_client = tracking
+    mock_feeds([("a1", "A1", 1, False)], [("b1", "B1", 1, False)])
+
+    await watcher.check_once()
+    await watcher.check_once()
+
+    assert len(made) == 2
+    assert made[0] is not made[1]
+    assert all(client.is_closed for client in made)

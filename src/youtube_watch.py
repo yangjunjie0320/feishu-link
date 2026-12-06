@@ -18,16 +18,17 @@ import os
 import re
 import tempfile
 import xml.etree.ElementTree as ET
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
 import yaml
 
-from .card import build_panel_card, card_message_wire_size
+from .card import build_notice_card, build_panel_card, card_message_wire_size
 from .config import Settings
 from .parsers.base import LinkMetadata
 from .sender import CardSender
@@ -215,6 +216,30 @@ def digest_due(now: datetime, last: datetime | None, interval_minutes: int) -> b
     return int(now.timestamp() // width) > int(last.timestamp() // width)
 
 
+def seconds_until_tick(now: datetime, width_seconds: float, lead_seconds: float = 0) -> float:
+    """Seconds until the next clock-aligned tick: multiples of width_seconds
+    (epoch-aligned, so whole minutes/hours in Beijing time), shifted
+    lead_seconds earlier. Never less than one second."""
+    shifted = now.timestamp() + lead_seconds
+    delay = width_seconds - (shifted % width_seconds)
+    return delay if delay >= 1 else delay + width_seconds
+
+
+def upcoming_boundary(
+    now: datetime, interval_minutes: int, lead_seconds: float
+) -> datetime | None:
+    """The next digest boundary when now is at most lead_seconds before it."""
+    width = interval_minutes * 60
+    boundary = (now.timestamp() // width + 1) * width
+    if boundary - now.timestamp() > lead_seconds:
+        return None
+    return datetime.fromtimestamp(boundary, tz=UTC)
+
+
+def _slot(moment: datetime, interval_minutes: int) -> int:
+    return int(moment.timestamp() // (interval_minutes * 60))
+
+
 class WatchState:
     """Persisted watcher state: seen ids per channel, the pending queue, the
     subscriber cache and when the last digest went out. Saved with an atomic
@@ -346,12 +371,32 @@ class YouTubeWatcher:
         preparer: CardPreparer,
         sender: CardSender,
         client: httpx.AsyncClient | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._settings = settings
         self._preparer = preparer
         self._sender = sender
-        self._client = client or httpx.AsyncClient(
-            timeout=settings.youtube_watch_feed_timeout,
+        # A long-lived pool kept dead connections after a network blip and
+        # failed every later poll with PoolTimeout (2026-12-06), so each round
+        # gets a fresh client unless one is injected (tests).
+        self._shared_client = client
+        self._round_client: httpx.AsyncClient | None = None
+        self._sleep = sleep
+        self._failed_rounds = 0
+        self._failing_since: datetime | None = None
+        self._health_alerted = False
+        self._round_errors: Counter[str] = Counter()
+
+    @property
+    def _client(self) -> httpx.AsyncClient:
+        client = self._round_client or self._shared_client
+        if client is None:
+            raise RuntimeError("youtube watch HTTP client used outside a round")
+        return client
+
+    def _new_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            timeout=self._settings.youtube_watch_feed_timeout,
             follow_redirects=True,
             headers={"User-Agent": _USER_AGENT, "Accept-Language": "en"},
         )
@@ -372,7 +417,15 @@ class YouTubeWatcher:
                 await self.check_once()
             except Exception:
                 logger.exception("youtube watch round failed")
-            await asyncio.sleep(self._settings.youtube_watch_interval_seconds)
+            # Polls land lead seconds before each clock tick, so the one just
+            # before the hour can prepare the digest and send it on the hour.
+            await self._sleep(
+                seconds_until_tick(
+                    now_utc(),
+                    self._settings.youtube_watch_interval_seconds,
+                    self._settings.youtube_watch_digest_lead_seconds,
+                )
+            )
 
     async def _fetch_feed(
         self, channel: WatchedChannel, gate: asyncio.Semaphore
@@ -385,6 +438,7 @@ class YouTubeWatcher:
                 response.raise_for_status()
                 return parse_feed(response.text)
             except (httpx.HTTPError, ET.ParseError, ValueError) as e:
+                self._round_errors[type(e).__name__] += 1
                 logger.warning(
                     "youtube feed failed: channel=%s id=%s error=%s",
                     channel.name,
@@ -445,7 +499,8 @@ class YouTubeWatcher:
 
     async def _poll(
         self, channels: list[WatchedChannel], state: WatchState, gate: asyncio.Semaphore
-    ) -> None:
+    ) -> int:
+        """Poll every feed into state; return how many feeds failed."""
         feeds = await asyncio.gather(*(self._fetch_feed(c, gate) for c in channels))
         cutoff = now_utc() - timedelta(hours=self._settings.youtube_watch_max_age_hours)
         candidates: list[FeedEntry] = []
@@ -493,6 +548,7 @@ class YouTubeWatcher:
             skipped or "{}",
             len(state.pending),
         )
+        return failed
 
     async def _send_digest(
         self,
@@ -500,7 +556,10 @@ class YouTubeWatcher:
         channels: list[WatchedChannel],
         state: WatchState,
         gate: asyncio.Semaphore,
+        at: datetime | None = None,
     ) -> int:
+        """Send the queued digest; with at, prepare everything first and hold
+        the send until that moment (the digest boundary)."""
         by_id = {c.channel_id: c for c in channels}
         dropped = [e for e in state.pending if e.channel_id not in by_id]
         if dropped:
@@ -527,6 +586,11 @@ class YouTubeWatcher:
             for e, (title, _) in zip(entries, prepared, strict=True)
         ]
 
+        if at is not None:
+            wait = (at - now_utc()).total_seconds()
+            if wait > 0:
+                await self._sleep(wait)
+            now = at
         stamp = format_beijing(now, "%m-%d %H:%M")
         digest_ids: list[str] = []
         for card_json in build_digest_cards(items, stamp):
@@ -577,9 +641,67 @@ class YouTubeWatcher:
             return "", ""
         return meta.translated_title.strip(), card_json
 
+    async def _health(self, failed: int, total: int, timed_out: bool) -> None:
+        """Alert once when most feeds keep failing round after round."""
+        broken = timed_out or (total > 0 and failed * 10 >= total * 9)
+        errors = dict(self._round_errors.most_common(3))
+        self._round_errors.clear()
+        if not broken:
+            if self._health_alerted and self._failing_since is not None:
+                await self._health_card(
+                    "YouTube 提醒已恢复",
+                    "**RSS 轮询已恢复正常，汇总会照常发出**\n"
+                    f"**故障开始**\u3000{format_beijing(self._failing_since, '%m-%d %H:%M')}",
+                    "green",
+                )
+            self._failed_rounds = 0
+            self._failing_since = None
+            self._health_alerted = False
+            return
+        self._failed_rounds += 1
+        if self._failing_since is None:
+            self._failing_since = now_utc()
+        threshold = self._settings.youtube_watch_alert_after_rounds
+        if self._health_alerted or self._failed_rounds < threshold:
+            return
+        detail = "轮询超时" if timed_out else f"{failed}/{total} 个频道失败"
+        kinds = "、".join(f"{name} {count}" for name, count in errors.items()) or "无"
+        self._health_alerted = await self._health_card(
+            "YouTube 提醒轮询失败",
+            "**连续多轮拉不到 RSS，汇总已暂停**\n"
+            f"**最近一轮**\u3000{detail}\n"
+            f"**连续失败**\u3000{self._failed_rounds} 轮\n"
+            f"**首次失败**\u3000{format_beijing(self._failing_since, '%m-%d %H:%M')}\n"
+            f"**错误类型**\u3000{kinds}\n"
+            "**处理**\u3000查看远端日志 src.youtube_watch；每轮已重建连接，网络恢复后会自动恢复",
+            "red",
+        )
+
+    async def _health_card(self, title: str, body: str, template: str) -> bool:
+        chat_id = self._settings.effective_net_monitor_chat_id()
+        if not chat_id:
+            logger.warning("youtube watch health card skipped: no chat: %s", title)
+            return False
+        sent = await self._sender.send_to_chat(
+            build_notice_card(title, body, template=template), chat_id
+        )
+        if sent:
+            logger.info("youtube watch health card sent: %s chat_id=%s", title, chat_id)
+        return sent
+
     async def check_once(self) -> int:
         """Poll once and, when a digest is due, send it. Return how many videos
         the digest announced (0 when none went out)."""
+        if self._shared_client is not None:
+            return await self._round()
+        async with self._new_client() as client:
+            self._round_client = client
+            try:
+                return await self._round()
+            finally:
+                self._round_client = None
+
+    async def _round(self) -> int:
         chat_id = self._chat_id()
         if not chat_id:
             logger.warning("youtube watch skipped: no youtube_watch_chat_id or report_chat_id")
@@ -591,14 +713,38 @@ class YouTubeWatcher:
             return 0
         state = WatchState(self._settings.youtube_watch_state_file)
         gate = asyncio.Semaphore(self._settings.youtube_watch_concurrency)
-        await self._poll(channels, state, gate)
-        state.save()
-
-        due = digest_due(
-            now_utc(), state.last_digest, self._settings.youtube_watch_digest_interval_minutes
-        )
-        if not state.pending or not due:
+        timed_out = False
+        failed = 0
+        try:
+            async with asyncio.timeout(self._settings.youtube_watch_poll_timeout_seconds):
+                failed = await self._poll(channels, state, gate)
+        except TimeoutError:
+            timed_out = True
+            logger.error(
+                "youtube watch poll timed out after %ss",
+                self._settings.youtube_watch_poll_timeout_seconds,
+            )
+        await self._health(failed, len(channels), timed_out)
+        if timed_out:
             return 0
-        announced = await self._send_digest(chat_id, channels, state, gate)
+        state.save()
+        if not state.pending:
+            return 0
+
+        interval = self._settings.youtube_watch_digest_interval_minutes
+        now = now_utc()
+        boundary = upcoming_boundary(
+            now, interval, self._settings.youtube_watch_digest_lead_seconds
+        )
+        last = state.last_digest
+        before_boundary = boundary is not None and (
+            last is None or _slot(last, interval) < _slot(boundary, interval)
+        )
+        if before_boundary:
+            announced = await self._send_digest(chat_id, channels, state, gate, at=boundary)
+        elif digest_due(now, last, interval):
+            announced = await self._send_digest(chat_id, channels, state, gate)
+        else:
+            return 0
         state.save()
         return announced
