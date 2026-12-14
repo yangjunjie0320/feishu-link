@@ -13,6 +13,7 @@ from src.parsers.base import LinkMetadata
 from src.time_utils import format_beijing, now_utc
 from src.youtube_watch import (
     DigestItem,
+    DigestSchedule,
     FeedEntry,
     WatchedChannel,
     WatchState,
@@ -22,6 +23,7 @@ from src.youtube_watch import (
     format_count_cn,
     live_flags,
     load_channels,
+    load_watch_list,
     parse_feed,
     parse_subscribers,
     seconds_until_tick,
@@ -196,7 +198,10 @@ def mock_subscribers(a: str = "8.03M", b: str = "3.45K") -> tuple[respx.Route, r
 def set_last_digest(settings: Settings, when: datetime | None) -> None:
     path = Path(settings.youtube_watch_state_file)
     data = json.loads(path.read_text(encoding="utf-8"))
+    # Written as a file from before digests were split: one time for all.
     data["last_digest"] = when.isoformat() if when else None
+    data.pop("last_digests", None)
+    data.pop("legacy_last_digest", None)
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
@@ -722,3 +727,172 @@ async def test_each_round_uses_and_closes_a_fresh_client(setup) -> None:
     assert len(made) == 2
     assert made[0] is not made[1]
     assert all(client.is_closed for client in made)
+
+
+# --- digests split by category ---------------------------------------------------
+
+
+def write_digests(path: Path) -> None:
+    path.write_text(
+        f"""
+- digest: 汽车相关
+  every_hours: 3
+  offset_hours: 0
+  groups:
+    - group: 中国汽车
+      channels:
+        - {{id: {CH_A}, name: Alpha}}
+- digest: 思想商业
+  every_hours: 3
+  offset_hours: 2
+  groups:
+    - group: 思想商业
+      channels:
+        - {{id: {CH_B}, name: Beta}}
+        - {{id: {CH_A}, name: Alpha again}}
+""",
+        encoding="utf-8",
+    )
+
+
+def test_load_watch_list_reads_digests_and_keeps_first_channel(tmp_path: Path) -> None:
+    path = tmp_path / "watch.yaml"
+    write_digests(path)
+
+    channels, digests = load_watch_list(path)
+
+    assert digests == [DigestSchedule("汽车相关", 180, 0), DigestSchedule("思想商业", 180, 120)]
+    assert [(c.channel_id, c.group, c.digest) for c in channels] == [
+        (CH_A, "中国汽车", "汽车相关"),
+        (CH_B, "思想商业", "思想商业"),
+    ]
+
+
+def test_load_watch_list_bare_groups_form_the_default_digest(tmp_path: Path) -> None:
+    path = tmp_path / "watch.yaml"
+    write_channels(path)
+
+    channels, digests = load_watch_list(path, 60)
+
+    assert digests == [DigestSchedule("", 60, 0)]
+    assert {c.digest for c in channels} == {""}
+    assert digests[0].label == "更新"
+
+
+@pytest.mark.parametrize(
+    ("schedule", "message"),
+    [
+        ("every_hours: 5", "divide 24"),
+        ("every_hours: 3\n  offset_hours: 3", "offset_hours"),
+        ("every_hours: x", "integers"),
+    ],
+)
+def test_load_watch_list_rejects_bad_schedules(
+    tmp_path: Path, schedule: str, message: str
+) -> None:
+    path = tmp_path / "watch.yaml"
+    path.write_text(f"- digest: X\n  {schedule}\n  groups: []\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        load_watch_list(path)
+
+
+def test_digest_slots_follow_the_beijing_clock_with_offset() -> None:
+    # every 3 hours, offset 1: turns over at Beijing 01:00, 04:00, ... 13:00
+    last = datetime(2026, 12, 14, 2, 5, tzinfo=UTC)  # 10:05 Beijing
+    assert not digest_due(datetime(2026, 12, 14, 4, 59, tzinfo=UTC), last, 180, 60)  # 12:59
+    assert digest_due(datetime(2026, 12, 14, 5, 1, tzinfo=UTC), last, 180, 60)  # 13:01
+
+    lead = timedelta(seconds=120)
+    ten = datetime(2026, 12, 14, 2, 0, tzinfo=UTC)  # 10:00 Beijing
+    assert upcoming_boundary(ten - lead, 180, 180, 60) == ten
+    assert upcoming_boundary(ten - lead, 180, 180, 0) is None
+    noon = datetime(2026, 12, 14, 4, 0, tzinfo=UTC)  # 12:00 Beijing
+    assert upcoming_boundary(noon - lead, 180, 180, 0) == noon
+    assert upcoming_boundary(noon - lead, 180, 180, 60) is None
+
+
+def test_state_keeps_a_time_per_digest_and_falls_back_to_the_old_one(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    old = datetime(2026, 12, 14, 3, 0, tzinfo=UTC)
+    path.write_text(json.dumps({"seen": {}, "last_digest": old.isoformat()}), encoding="utf-8")
+
+    state = WatchState(path)
+    assert state.last_for("汽车相关") == old
+    newer = old + timedelta(hours=1)
+    state.last_digests["汽车相关"] = newer
+    state.save()
+
+    reloaded = WatchState(path)
+    assert reloaded.last_for("汽车相关") == newer
+    assert reloaded.last_for("思想商业") == old
+    # Code from before the split reads the latest send after a rollback.
+    assert json.loads(path.read_text(encoding="utf-8"))["last_digest"] == newer.isoformat()
+
+
+@respx.mock
+async def test_each_digest_goes_out_in_its_own_slot(
+    setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, watcher, _, sender = setup
+    write_digests(Path(settings.youtube_watch_channels_file))
+    await seed(watcher)
+
+    # The next Beijing 00:00/03:00/... boundary: the car digest's slot turns over.
+    shift = 8 * 3600
+    car_hour = datetime.fromtimestamp(
+        ((now_utc().timestamp() + shift) // 10800 + 1) * 10800 - shift, tz=UTC
+    )
+    fake_now = car_hour + timedelta(seconds=60)
+    monkeypatch.setattr("src.youtube_watch.now_utc", lambda: fake_now)
+    set_last_digest(settings, car_hour - timedelta(minutes=10))
+    mock_feeds([("a2", "A2", 0.1, False), ("a1", "A1", 1, False)], [("bs", "BS", 0.1, True)])
+    mock_watch("a2")
+    mock_subscribers()
+
+    assert await watcher.check_once() == 1
+
+    (car,) = sender.digests
+    assert json.loads(car)["header"]["title"]["content"].startswith("YouTube 汽车相关 1 条 · ")
+    assert list(digest_lines(car)) == ["中国汽车 · 1 条"]
+    state = WatchState(settings.youtube_watch_state_file)
+    assert [e.video_id for e in state.pending] == ["bs"]
+    assert state.last_for("汽车相关") == fake_now
+
+    # An hour later nothing turns over; two hours later the 思想商业 slot does.
+    fake_now = car_hour + timedelta(hours=1, seconds=60)
+    assert await watcher.check_once() == 0
+    fake_now = car_hour + timedelta(hours=2, seconds=60)
+    assert await watcher.check_once() == 1
+
+    thought = sender.digests[1]
+    assert json.loads(thought)["header"]["title"]["content"].startswith("YouTube 思想商业 1 条")
+    assert list(digest_lines(thought)) == ["思想商业 · 1 条"]
+    assert WatchState(settings.youtube_watch_state_file).pending == []
+
+
+@respx.mock
+async def test_digests_sharing_a_boundary_all_go_out_after_migration(
+    setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, watcher, _, sender = setup
+    path = Path(settings.youtube_watch_channels_file)
+    write_digests(path)
+    path.write_text(path.read_text(encoding="utf-8").replace("offset_hours: 2", "offset_hours: 0"))
+    await seed(watcher)
+
+    shift = 8 * 3600
+    hour = datetime.fromtimestamp(
+        ((now_utc().timestamp() + shift) // 10800 + 1) * 10800 - shift, tz=UTC
+    )
+    fake_now = hour + timedelta(seconds=60)
+    monkeypatch.setattr("src.youtube_watch.now_utc", lambda: fake_now)
+    set_last_digest(settings, hour - timedelta(minutes=10))
+    mock_feeds([("a2", "A2", 0.1, False), ("a1", "A1", 1, False)], [("bs", "BS", 0.1, True)])
+    mock_watch("a2")
+    mock_subscribers()
+
+    assert await watcher.check_once() == 2
+
+    titles = [json.loads(card)["header"]["title"]["content"] for card in sender.digests]
+    assert [t.split(" · ")[0] for t in titles] == ["YouTube 汽车相关 1 条", "YouTube 思想商业 1 条"]

@@ -54,14 +54,15 @@ net_monitor_chat_id: ""          # empty falls back to report_chat_id, then arch
 
 # YouTube channel update alerts: poll channel RSS from youtube_watch.yaml, queue
 # new videos (Shorts included; live streams and premieres skipped) and post one
-# folded digest per interval. See DESIGN.md (2026-12-05).
+# folded digest per category on that category's schedule (set in the watch
+# list). See DESIGN.md (2026-12-05, 2026-12-14).
 youtube_watch_enabled: false
 youtube_watch_chat_id: ""        # empty falls back to report_chat_id
 youtube_watch_interval_seconds: 600
 youtube_watch_channels_file: "youtube_watch.yaml"
 youtube_watch_state_file: "state/youtube_watch.json"
 youtube_watch_max_age_hours: 24
-youtube_watch_digest_interval_minutes: 60   # 60 = one digest per hour, on the hour
+youtube_watch_digest_interval_minutes: 60   # only for a watch list without digest blocks
 youtube_watch_subscriber_ttl_hours: 24
 youtube_watch_digest_lead_seconds: 180       # polls land this early, so the digest goes out on the hour
 youtube_watch_poll_timeout_seconds: 300

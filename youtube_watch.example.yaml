@@ -1,10 +1,21 @@
 # Watch list for the YouTube update alerts (copy to youtube_watch.yaml).
-# Groups become the digest's folded panels, in this order; a channel listed
-# twice keeps its first group.
-- group: 中国汽车
-  channels:
-    - {id: UCKy7climtQsehKTVmvMlOhA, name: Chinese Car Reviewer}
-- group: 思想商业
-  channels:
-    - {id: UCvJJ_dzjViJCoLf5uKUTwoA, name: CNBC}
-    - {id: UCcyq283he07B7_KUX07mmtA, name: Business Insider}
+# Each digest is posted as its own card on its own schedule: Beijing hours h
+# with h % every_hours == offset_hours (every_hours must divide 24). Its groups
+# become the card's folded panels, in this order. A channel listed twice keeps
+# its first group. Bare `- group:` blocks at the top level (the older format)
+# form one default digest on youtube_watch_digest_interval_minutes.
+- digest: 汽车相关
+  every_hours: 3
+  offset_hours: 0          # 00:00, 03:00, ... 21:00
+  groups:
+    - group: 中国汽车
+      channels:
+        - {id: UCKy7climtQsehKTVmvMlOhA, name: Chinese Car Reviewer}
+- digest: 思想商业
+  every_hours: 3
+  offset_hours: 2          # 02:00, 05:00, ... 23:00
+  groups:
+    - group: 思想商业
+      channels:
+        - {id: UCvJJ_dzjViJCoLf5uKUTwoA, name: CNBC}
+        - {id: UCcyq283he07B7_KUX07mmtA, name: Business Insider}

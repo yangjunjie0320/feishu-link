@@ -1,12 +1,14 @@
 """Poll YouTube channel RSS feeds and push new videos to a chat.
 
 Every poll queues new videos (Shorts included; live streams, upcoming streams
-and premieres skipped). Once per digest interval the queue goes out as one
-digest card with a collapsed panel per group, each line naming the channel,
-its subscriber count, the Beijing publish time and the Chinese title (the
-original when translation fails) linking to the video; the standard video
-card for each item then follows inside the digest's thread. See DESIGN.md
-(2026-12-05).
+and premieres skipped). The watch list sorts groups into digests, each with
+its own schedule on the Beijing clock; when a digest's slot turns over, its
+share of the queue goes out as one digest card with a collapsed panel per
+group, each line naming the channel, its subscriber count, the Beijing
+publish time and the Chinese title (the original when translation fails)
+linking to the video; the standard video card for each item then follows
+inside the digest's thread. See DESIGN.md
+(2026-12-05, 2026-12-14).
 """
 
 from __future__ import annotations
@@ -65,6 +67,10 @@ _SUBSCRIBERS_LABEL_RE = re.compile(
 )
 # e.g. "content":"8.03M subscribers"
 _SUBSCRIBERS_SHORT_RE = re.compile(r'"content":"([\d.,]+)\s*([KMB]?) subscribers?"')
+# Digest slots are aligned to Beijing midnight (UTC+8, no DST).
+_BEIJING_OFFSET_SECONDS = 8 * 3600
+# Card title word for the default digest (a watch list without digest blocks).
+_DEFAULT_LABEL = "更新"
 _MULTIPLIER = {
     "": 1,
     "K": 1_000,
@@ -81,6 +87,22 @@ class WatchedChannel:
     channel_id: str
     name: str
     group: str
+    # Name of the digest the channel's group belongs to; "" is the default one.
+    digest: str = ""
+
+
+@dataclass(frozen=True)
+class DigestSchedule:
+    """One digest: its slots are interval_minutes wide, shifted offset_minutes
+    from Beijing midnight."""
+
+    name: str
+    interval_minutes: int
+    offset_minutes: int = 0
+
+    @property
+    def label(self) -> str:
+        return self.name or _DEFAULT_LABEL
 
 
 @dataclass(frozen=True)
@@ -130,12 +152,26 @@ class CardPreparer(Protocol):
 
 
 def load_channels(path: str | Path) -> list[WatchedChannel]:
-    """Read the watch list. A channel listed under several groups keeps the
-    first one, so it is fetched and announced once."""
+    """Read the watch list's channels; see load_watch_list."""
+    return load_watch_list(path)[0]
+
+
+def load_watch_list(
+    path: str | Path, default_interval_minutes: int = 60
+) -> tuple[list[WatchedChannel], list[DigestSchedule]]:
+    """Read the watch list: digest blocks (digest, every_hours, offset_hours,
+    groups) and/or bare group blocks, which form the default digest on
+    default_interval_minutes. A channel listed several times keeps its first
+    group, so it is fetched and announced once. Raises ValueError on a bad
+    schedule."""
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or []
+    if not isinstance(raw, list):
+        raise ValueError("watch list must be a list of digest or group blocks")
     channels: list[WatchedChannel] = []
+    digests: list[DigestSchedule] = []
     seen: set[str] = set()
-    for block in raw:
+
+    def add_group(block: dict[str, Any], digest: str) -> None:
         group = str(block.get("group") or "").strip() or "未分类"
         for item in block.get("channels") or []:
             channel_id = str(item.get("id") or "").strip()
@@ -143,8 +179,36 @@ def load_channels(path: str | Path) -> list[WatchedChannel]:
                 continue
             seen.add(channel_id)
             name = str(item.get("name") or channel_id).strip()
-            channels.append(WatchedChannel(channel_id, name, group))
-    return channels
+            channels.append(WatchedChannel(channel_id, name, group, digest))
+
+    for block in raw:
+        if "digest" in block:
+            name = str(block.get("digest") or "").strip()
+            if not name:
+                raise ValueError("digest block without a name")
+            if any(d.name == name for d in digests):
+                raise ValueError(f"digest {name!r} listed twice")
+            digests.append(_digest_schedule(name, block))
+            for group_block in block.get("groups") or []:
+                add_group(group_block, name)
+        else:
+            if not any(d.name == "" for d in digests):
+                digests.append(DigestSchedule("", default_interval_minutes))
+            add_group(block, "")
+    return channels, digests
+
+
+def _digest_schedule(name: str, block: dict[str, Any]) -> DigestSchedule:
+    try:
+        every = int(block.get("every_hours", 1))
+        offset = int(block.get("offset_hours", 0))
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"digest {name!r}: every_hours/offset_hours must be integers") from e
+    if every < 1 or 24 % every:
+        raise ValueError(f"digest {name!r}: every_hours must divide 24, got {every}")
+    if not 0 <= offset < every:
+        raise ValueError(f"digest {name!r}: offset_hours must be 0..{every - 1}, got {offset}")
+    return DigestSchedule(name, every * 60, offset * 60)
 
 
 def parse_feed(xml_text: str) -> list[FeedEntry]:
@@ -206,14 +270,26 @@ def format_count_cn(count: int) -> str:
     return text.replace(".0亿", "亿").replace(".0万", "万")
 
 
-def digest_due(now: datetime, last: datetime | None, interval_minutes: int) -> bool:
-    """True once now has entered a later interval slot than the last digest.
-    Slots are aligned to the epoch, so a 60-minute interval turns over on the
-    hour (Beijing time is a whole-hour offset)."""
+def _shifted(moment: datetime, offset_minutes: int) -> float:
+    """Seconds on the Beijing clock, minus the digest's offset."""
+    return moment.timestamp() + _BEIJING_OFFSET_SECONDS - offset_minutes * 60
+
+
+def _slot(moment: datetime, interval_minutes: int, offset_minutes: int = 0) -> int:
+    return int(_shifted(moment, offset_minutes) // (interval_minutes * 60))
+
+
+def digest_due(
+    now: datetime, last: datetime | None, interval_minutes: int, offset_minutes: int = 0
+) -> bool:
+    """True once now has entered a later slot than the last digest. Slots
+    start at Beijing midnight plus offset_minutes and repeat every
+    interval_minutes, so 180/60 turns over at 01:00, 04:00, ... Beijing."""
     if last is None:
         return True
-    width = interval_minutes * 60
-    return int(now.timestamp() // width) > int(last.timestamp() // width)
+    return _slot(now, interval_minutes, offset_minutes) > _slot(
+        last, interval_minutes, offset_minutes
+    )
 
 
 def seconds_until_tick(now: datetime, width_seconds: float, lead_seconds: float = 0) -> float:
@@ -226,32 +302,31 @@ def seconds_until_tick(now: datetime, width_seconds: float, lead_seconds: float 
 
 
 def upcoming_boundary(
-    now: datetime, interval_minutes: int, lead_seconds: float
+    now: datetime, interval_minutes: int, lead_seconds: float, offset_minutes: int = 0
 ) -> datetime | None:
-    """The next digest boundary when now is at most lead_seconds before it."""
+    """The next slot boundary when now is at most lead_seconds before it."""
     width = interval_minutes * 60
-    boundary = (now.timestamp() // width + 1) * width
-    if boundary - now.timestamp() > lead_seconds:
+    shifted = _shifted(now, offset_minutes)
+    remaining = (shifted // width + 1) * width - shifted
+    if remaining > lead_seconds:
         return None
-    return datetime.fromtimestamp(boundary, tz=UTC)
-
-
-def _slot(moment: datetime, interval_minutes: int) -> int:
-    return int(moment.timestamp() // (interval_minutes * 60))
+    return datetime.fromtimestamp(now.timestamp() + remaining, tz=UTC)
 
 
 class WatchState:
     """Persisted watcher state: seen ids per channel, the pending queue, the
-    subscriber cache and when the last digest went out. Saved with an atomic
+    subscriber cache and when each digest last went out. Saved with an atomic
     replace. A plain {channel_id: [video_id]} file from the first version is
-    read as the seen map."""
+    read as the seen map; a digest without its own time falls back to the
+    single last_digest of files written before digests were split."""
 
     def __init__(self, path: str | Path) -> None:
         self._path = Path(path)
         self.seen: dict[str, list[str]] = {}
         self.pending: list[FeedEntry] = []
         self.subscribers: dict[str, dict[str, Any]] = {}
-        self.last_digest: datetime | None = None
+        self.last_digests: dict[str, datetime] = {}
+        self._legacy_last: datetime | None = None
         if not self._path.exists():
             return
         loaded = json.loads(self._path.read_text(encoding="utf-8"))
@@ -261,8 +336,29 @@ class WatchState:
         self.seen = {str(k): [str(v) for v in vs] for k, vs in loaded["seen"].items()}
         self.pending = [FeedEntry.from_json(item) for item in loaded.get("pending") or []]
         self.subscribers = dict(loaded.get("subscribers") or {})
-        last = loaded.get("last_digest")
-        self.last_digest = datetime.fromisoformat(last) if last else None
+        # Files from before the split only have last_digest; later files keep
+        # that original time under legacy_last_digest, since their
+        # last_digest is the latest send (for rollback) and must not become
+        # the fallback of a digest that has not gone out yet.
+        legacy_key = "legacy_last_digest" if "last_digests" in loaded else "last_digest"
+        last = loaded.get(legacy_key)
+        self._legacy_last = datetime.fromisoformat(last) if last else None
+        self.last_digests = {
+            str(name): datetime.fromisoformat(str(when))
+            for name, when in (loaded.get("last_digests") or {}).items()
+        }
+
+    def last_for(self, digest: str) -> datetime | None:
+        return self.last_digests.get(digest, self._legacy_last)
+
+    @property
+    def last_digest(self) -> datetime | None:
+        """The default digest's last send."""
+        return self.last_for("")
+
+    @last_digest.setter
+    def last_digest(self, when: datetime) -> None:
+        self.last_digests[""] = when
 
     def knows(self, channel_id: str) -> bool:
         return channel_id in self.seen
@@ -294,11 +390,17 @@ class WatchState:
         return int(cached["count"]) if cached else None
 
     def save(self) -> None:
+        times = [*self.last_digests.values(), *([self._legacy_last] if self._legacy_last else [])]
+        latest = max(times) if times else None
         data = {
             "seen": self.seen,
             "pending": [entry.to_json() for entry in self.pending],
             "subscribers": self.subscribers,
-            "last_digest": self.last_digest.isoformat() if self.last_digest else None,
+            "last_digests": {k: v.isoformat() for k, v in self.last_digests.items()},
+            # The latest send overall: what code from before the split reads
+            # after a rollback.
+            "last_digest": latest.isoformat() if latest else None,
+            "legacy_last_digest": self._legacy_last.isoformat() if self._legacy_last else None,
         }
         self._path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self._path.parent, prefix=self._path.name, suffix=".tmp")
@@ -338,11 +440,13 @@ def _digest_sections(items: Sequence[DigestItem]) -> list[tuple[str, str]]:
     return [(f"{group} · {len(lines)} 条", "\n".join(lines)) for group, lines in sections]
 
 
-def build_digest_cards(items: Sequence[DigestItem], stamp: str) -> list[str]:
+def build_digest_cards(
+    items: Sequence[DigestItem], stamp: str, label: str = _DEFAULT_LABEL
+) -> list[str]:
     """One card when it fits, otherwise consecutive parts that each fit."""
     total = len(items)
     # Measure with the longest title a part can get, so no final part overflows.
-    widest_title = f"YouTube 更新 {total} 条 · {stamp}（{total}/{total}）"
+    widest_title = f"YouTube {label} {total} 条 · {stamp}（{total}/{total}）"
     chunks: list[list[DigestItem]] = []
     current: list[DigestItem] = []
     for item in items:
@@ -359,7 +463,7 @@ def build_digest_cards(items: Sequence[DigestItem], stamp: str) -> list[str]:
     cards: list[str] = []
     for index, chunk in enumerate(chunks, start=1):
         part = f"（{index}/{len(chunks)}）" if len(chunks) > 1 else ""
-        title = f"YouTube 更新 {total} 条 · {stamp}{part}"
+        title = f"YouTube {label} {total} 条 · {stamp}{part}"
         cards.append(build_panel_card(title, _digest_sections(chunk)))
     return cards
 
@@ -406,7 +510,7 @@ class YouTubeWatcher:
 
     async def run(self) -> None:
         logger.info(
-            "youtube watch started: poll=%ss digest=%smin channels_file=%s chat_id=%s",
+            "youtube watch started: poll=%ss default_digest=%smin channels_file=%s chat_id=%s",
             self._settings.youtube_watch_interval_seconds,
             self._settings.youtube_watch_digest_interval_minutes,
             self._settings.youtube_watch_channels_file,
@@ -553,21 +657,19 @@ class YouTubeWatcher:
     async def _send_digest(
         self,
         chat_id: str,
+        digest: DigestSchedule,
         channels: list[WatchedChannel],
         state: WatchState,
         gate: asyncio.Semaphore,
         at: datetime | None = None,
     ) -> int:
-        """Send the queued digest; with at, prepare everything first and hold
-        the send until that moment (the digest boundary)."""
+        """Send one digest's share of the queue; channels are that digest's.
+        With at, prepare everything first and hold the send until that moment
+        (the slot boundary)."""
         by_id = {c.channel_id: c for c in channels}
-        dropped = [e for e in state.pending if e.channel_id not in by_id]
-        if dropped:
-            logger.info("youtube watch dropped %d pending from removed channels", len(dropped))
         entries = [e for e in state.pending if e.channel_id in by_id]
         now = now_utc()
         if not entries:
-            state.pending = []
             return 0
 
         channel_ids = sorted({e.channel_id for e in entries})
@@ -593,19 +695,24 @@ class YouTubeWatcher:
             now = at
         stamp = format_beijing(now, "%m-%d %H:%M")
         digest_ids: list[str] = []
-        for card_json in build_digest_cards(items, stamp):
+        for card_json in build_digest_cards(items, stamp, digest.label):
             message_id = await self._sender.send_to_chat_returning_id(card_json, chat_id)
             if message_id is None:
-                logger.error("youtube digest send failed; pending kept for next poll")
+                logger.error(
+                    "youtube digest send failed; pending kept for next poll: digest=%s",
+                    digest.label,
+                )
                 return 0
             digest_ids.append(message_id)
-        # The digest is out: clear the queue before the per-video cards, so a
-        # crash below never repeats the digest.
-        state.pending = []
-        state.last_digest = now
+        # The digest is out: take its entries off the queue before the
+        # per-video cards, so a crash below never repeats the digest.
+        sent = {(e.channel_id, e.video_id) for e in entries}
+        state.pending = [e for e in state.pending if (e.channel_id, e.video_id) not in sent]
+        state.last_digests[digest.name] = now
         state.save()
         logger.info(
-            "youtube digest sent: videos=%d shorts=%d cards=%d chat_id=%s",
+            "youtube digest sent: digest=%s videos=%d shorts=%d cards=%d chat_id=%s",
+            digest.label,
             len(items),
             sum(1 for item in items if item.entry.is_short),
             len(digest_ids),
@@ -707,8 +814,11 @@ class YouTubeWatcher:
             logger.warning("youtube watch skipped: no youtube_watch_chat_id or report_chat_id")
             return 0
         try:
-            channels = load_channels(self._settings.youtube_watch_channels_file)
-        except (OSError, yaml.YAMLError) as e:
+            channels, digests = load_watch_list(
+                self._settings.youtube_watch_channels_file,
+                self._settings.youtube_watch_digest_interval_minutes,
+            )
+        except (OSError, yaml.YAMLError, ValueError, AttributeError) as e:
             logger.error("youtube watch list unreadable: %s", e)
             return 0
         state = WatchState(self._settings.youtube_watch_state_file)
@@ -727,23 +837,47 @@ class YouTubeWatcher:
         await self._health(failed, len(channels), timed_out)
         if timed_out:
             return 0
+        known = {c.channel_id for c in channels}
+        dropped = [e for e in state.pending if e.channel_id not in known]
+        if dropped:
+            logger.info("youtube watch dropped %d pending from removed channels", len(dropped))
+            state.pending = [e for e in state.pending if e.channel_id in known]
         state.save()
-        if not state.pending:
-            return 0
 
-        interval = self._settings.youtube_watch_digest_interval_minutes
+        announced = 0
+        for digest in digests:
+            members = [c for c in channels if c.digest == digest.name]
+            ids = {c.channel_id for c in members}
+            if not any(e.channel_id in ids for e in state.pending):
+                continue
+            announced += await self._maybe_send(chat_id, digest, members, state, gate)
+        return announced
+
+    async def _maybe_send(
+        self,
+        chat_id: str,
+        digest: DigestSchedule,
+        channels: list[WatchedChannel],
+        state: WatchState,
+        gate: asyncio.Semaphore,
+    ) -> int:
+        """Send the digest when its slot is about to turn over (held until the
+        boundary) or already has since its last send."""
+        interval, offset = digest.interval_minutes, digest.offset_minutes
         now = now_utc()
         boundary = upcoming_boundary(
-            now, interval, self._settings.youtube_watch_digest_lead_seconds
+            now, interval, self._settings.youtube_watch_digest_lead_seconds, offset
         )
-        last = state.last_digest
+        last = state.last_for(digest.name)
         before_boundary = boundary is not None and (
-            last is None or _slot(last, interval) < _slot(boundary, interval)
+            last is None or _slot(last, interval, offset) < _slot(boundary, interval, offset)
         )
         if before_boundary:
-            announced = await self._send_digest(chat_id, channels, state, gate, at=boundary)
-        elif digest_due(now, last, interval):
-            announced = await self._send_digest(chat_id, channels, state, gate)
+            announced = await self._send_digest(
+                chat_id, digest, channels, state, gate, at=boundary
+            )
+        elif digest_due(now, last, interval, offset):
+            announced = await self._send_digest(chat_id, digest, channels, state, gate)
         else:
             return 0
         state.save()
