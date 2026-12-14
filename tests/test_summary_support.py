@@ -203,6 +203,7 @@ def test_missing_platform_label_can_use_the_real_url_domain() -> None:
         "https://www.bilibili.com/video/BV1BCGB66E8P/?p=2&vd_source=share",
         "https://m.bilibili.com/video/BV1BCGB66E8P?p=02",
         "https://b23.tv/shared?p=2",
+        "https://bili2233.cn/shared?p=2",
     ],
 )
 def test_metadata_summary_preserves_the_shared_part_missing_from_canonical(source: str) -> None:
@@ -234,6 +235,7 @@ def test_metadata_summary_preserves_av_id_part() -> None:
         "https://evil.example/b23.tv/shared?p=2",
         "https://b23.tv.evil.example/shared?p=2",
         "https://b23.tv/video/BV1BCGB66E8X?p=2",
+        "https://bili2233.cn.evil.example/shared?p=2",
     ],
 )
 def test_metadata_summary_does_not_transfer_parts_from_unrelated_content(source: str) -> None:

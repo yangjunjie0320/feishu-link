@@ -1,4 +1,10 @@
-from src.platforms import detect_platform, normalize_url, normalized_domain
+from src.platforms import (
+    detect_platform,
+    is_bilibili_short_link,
+    is_short_video_platform,
+    normalize_url,
+    normalized_domain,
+)
 
 
 def test_normalized_domain() -> None:
@@ -7,6 +13,8 @@ def test_normalized_domain() -> None:
 
 def test_detect_platforms() -> None:
     assert detect_platform("https://b23.tv/abc") == "bilibili"
+    assert detect_platform("https://bili2233.cn/nTanVfu") == "bilibili"
+    assert detect_platform("https://bili2233.cn.example.com/abc") == "web"
     assert detect_platform("https://www.instagram.com/reel/abc") == "instagram"
     assert detect_platform("https://www.tiktok.com/@u/video/123") == "tiktok"
     assert detect_platform("https://www.douyin.com/note/123") == "douyin"
@@ -74,3 +82,10 @@ def test_normalize_url_preserves_content_selectors() -> None:
     assert normalize_url("https://www.youtube.com/watch?v=first") != normalize_url(
         "https://www.youtube.com/watch?v=second"
     )
+
+
+def test_bili2233_short_link_is_a_supported_bilibili_short_link() -> None:
+    assert is_short_video_platform("https://bili2233.cn/nTanVfu")
+    assert is_bilibili_short_link("https://bili2233.cn/nTanVfu")
+    assert is_bilibili_short_link("https://b23.tv/abc")
+    assert not is_bilibili_short_link("https://www.bilibili.com/video/BV1M1CvzrEqq")

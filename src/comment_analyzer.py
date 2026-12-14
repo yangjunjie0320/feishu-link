@@ -24,7 +24,7 @@ from .http_errors import describe_request_error
 from .parsers.instagram_media_info import _shortcode_from_url, _shortcode_to_media_id
 from .parsers.og_meta import _USER_AGENT, _request_headers
 from .parsers.x_graphql import tweet_id_from_url, x_api_headers, x_graphql_endpoint
-from .platforms import detect_platform
+from .platforms import detect_platform, is_bilibili_short_link
 from .tiktok_comments import TikTokCommentClient, TikTokCommentError, resolve_tiktok_url
 from .ytdlp_options import (
     YtDlpSignalLogger,
@@ -36,7 +36,9 @@ from .ytdlp_options import (
 logger = logging.getLogger(__name__)
 
 _MAX_COMMENT_FETCH_LIMIT = 500
-_BILIBILI_BVID_RE = re.compile(r"(?:bilibili\.com/video/|b23\.tv/)?(BV[A-Za-z0-9]+)")
+_BILIBILI_BVID_RE = re.compile(
+    r"(?:bilibili\.com/video/|b23\.tv/|bili2233\.cn/)?(BV[A-Za-z0-9]+)"
+)
 _BILIBILI_WBI_KEY_TTL_SECONDS = 30
 _X_TWEET_DETAIL_QUERY_ID = "jd3V43oDY9cY7obs1YMfbQ"
 _RAW_COMMENT_SCAN_LIMIT = 5000
@@ -480,7 +482,7 @@ class CommentAnalyzer:
         )
 
     async def _resolve_bilibili_url(self, url: str) -> str:
-        if "b23.tv" not in url:
+        if not is_bilibili_short_link(url):
             return url
         try:
             response = await self._client.head(url, follow_redirects=True)

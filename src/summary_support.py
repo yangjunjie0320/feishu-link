@@ -6,14 +6,14 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from .bibi_models import SummaryProvenance
 from .card_metadata import is_placeholder
 from .parsers.base import LinkMetadata, MediaType
-from .platforms import detect_platform, normalize_url
+from .platforms import BILIBILI_SHORT_HOSTS, detect_platform, normalize_url
 from .xiaohongshu import access_url, note_id, note_key
 
 _VIDEO_ID = re.compile(r"[0-9]+")
 _YOUTUBE_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 _BILIBILI_ID = re.compile(r"BV[A-Za-z0-9]{10}|av[0-9]+")
 _SUPPORTED_DOMAINS = {
-    "bilibili": ("bilibili.com", "b23.tv"),
+    "bilibili": ("bilibili.com", *sorted(BILIBILI_SHORT_HOSTS)),
     "youtube": ("youtube.com", "youtu.be"),
     "tiktok": ("tiktok.com",),
     "douyin": ("douyin.com", "iesdouyin.com"),
@@ -102,7 +102,7 @@ def summary_url_for_metadata(meta: LinkMetadata) -> str:
     source_path = urlparse(canonical_summary_url(meta.source_url)).path
     same_video = source_path == canonical_path and is_summary_video_url(meta.source_url)
     resolved_short_link = (
-        source.hostname in {"b23.tv", "www.b23.tv"}
+        (source.hostname or "").removeprefix("www.") in BILIBILI_SHORT_HOSTS
         and len([part for part in source.path.split("/") if part]) == 1
     )
     if same_video or resolved_short_link:

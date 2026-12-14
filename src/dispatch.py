@@ -36,7 +36,7 @@ from .parsers.x_graphql import XGraphQLParser
 from .parsers.x_oembed import XOEmbedParser
 from .parsers.youtube import YouTubeParser, extract_video_id, is_youtube_url
 from .parsers.ytdlp import YtDlpMetadataParser
-from .platforms import detect_platform
+from .platforms import BILIBILI_SHORT_HOSTS, detect_platform
 from .xiaohongshu import note_id
 
 logger = logging.getLogger(__name__)
@@ -565,7 +565,9 @@ def _supported_card_url(url: str, platform: str) -> bool:
         return bool(re.search(r"/(?:video|note|slides)/\d+(?:/|$)", path)) or (
             parsed.hostname == "v.douyin.com" and bool(path.strip("/"))
         ) or bool(re.search(r"(?:^|&)modal_id=\d+", parsed.query))
-    return platform == "bilibili" and ("/video/" in path or parsed.hostname == "b23.tv")
+    return platform == "bilibili" and (
+        "/video/" in path or parsed.hostname in BILIBILI_SHORT_HOSTS
+    )
 
 
 def _friendly_parse_warning(url: str, platform: str, reason: str) -> str:

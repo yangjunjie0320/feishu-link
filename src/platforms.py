@@ -5,6 +5,10 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from .xiaohongshu import note_key
 
+# Bilibili share short links. bili2233.cn is a newer alias of b23.tv: the same
+# short code redirects to the same video on either host (2026-12-14).
+BILIBILI_SHORT_HOSTS = frozenset({"b23.tv", "bili2233.cn"})
+
 # 跟踪/分享参数,归档去重比对时忽略(尽力而为的黑名单,来自实际见过的分享链接)
 _TRACKING_PARAMS = {
     "share_source",
@@ -72,7 +76,9 @@ def detect_platform(url: str) -> str:
     domain = normalized_domain(url)
     if domain in {"xiaohongshu.com", "xhslink.com"} or domain.endswith(".xiaohongshu.com"):
         return "xiaohongshu"
-    if domain in {"bilibili.com", "b23.tv"} or domain.endswith(".bilibili.com"):
+    if domain == "bilibili.com" or domain in BILIBILI_SHORT_HOSTS or domain.endswith(
+        ".bilibili.com"
+    ):
         return "bilibili"
     if domain == "instagram.com" or domain.endswith(".instagram.com"):
         return "instagram"
@@ -87,6 +93,10 @@ def detect_platform(url: str) -> str:
     if domain in {"x.com", "twitter.com"} or domain.endswith(".twitter.com"):
         return "x"
     return "web"
+
+
+def is_bilibili_short_link(url: str) -> bool:
+    return normalized_domain(url) in BILIBILI_SHORT_HOSTS
 
 
 def is_short_video_platform(url: str) -> bool:

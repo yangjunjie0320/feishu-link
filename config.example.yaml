@@ -75,6 +75,7 @@ youtube_api_key: ""
 link_allowlist:
   - "bilibili\\.com"
   - "b23\\.tv"
+  - "bili2233\\.cn"
   - "instagram\\.com"
   - "tiktok\\.com"
   - "youtube\\.com"

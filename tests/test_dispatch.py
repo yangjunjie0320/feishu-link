@@ -245,3 +245,10 @@ async def test_youtube_keeps_api_channel_over_ytdlp() -> None:
         meta = await dispatcher.parse("https://www.youtube.com/watch?v=abc123def45")
 
     assert meta.channel == "API Channel"
+
+
+def test_bilibili_short_links_on_either_host_are_card_urls() -> None:
+    from src.dispatch import _supported_card_url
+
+    assert _supported_card_url("https://b23.tv/nTanVfu", "bilibili")
+    assert _supported_card_url("https://bili2233.cn/nTanVfu", "bilibili")
