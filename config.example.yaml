@@ -35,9 +35,12 @@ net_monitor_proxy_url: "http://127.0.0.1:7897"
 net_monitor_controller_url: ""   # empty discovers it from the core's -ext-ctl flag
 net_monitor_selector_group: "TgfishAPP"
 net_monitor_candidate_group: "自动选择"
-net_monitor_allowed_node_keywords: ["新加坡", "台湾", "日本", "香港 04 家宽", "香港 05 家宽"]
-# Exclusions override region keywords; these exclude 5x residential nodes.
-net_monitor_excluded_node_patterns: ["家宽.*(?<![\\d.])5\\s*倍率|(?<![\\d.])5\\s*倍率.*家宽"]
+# Only regions OpenAI serves: Codex and OpenClaw share this egress.
+net_monitor_allowed_node_keywords: ["新加坡", "台湾", "日本"]
+# Exclusions override region keywords: 5x residential nodes, and HK/Macau.
+net_monitor_excluded_node_patterns:
+  - '家宽.*(?<![\d.])5\s*倍率|(?<![\d.])5\s*倍率.*家宽'
+  - '香港|澳门|🇭🇰|🇲🇴'   # not served by OpenAI
 # Preferred nodes are tried first and migrated to while healthy.
 net_monitor_preferred_node_patterns: ["家宽"]
 # A node that failed its probes is tried last (and not migrated to) for this long; 0 disables.
