@@ -472,7 +472,27 @@ class NetMonitor:
 
     async def _switch(self, current: str, reason: str, before: ProbeRound) -> None:
         group = self._settings.net_monitor_selector_group
-        delays = await self._controller.group_delays(self._settings.net_monitor_candidate_group)
+        try:
+            delays = await self._controller.group_delays(
+                self._settings.net_monitor_candidate_group
+            )
+        except ControllerUnavailableError as e:
+            # mihomo answers 504 when every member times out: the whole
+            # egress is down, which is exactly the outage to report.
+            await self._alert_outage(
+                Notice(
+                    "网络监控：没有可用节点",
+                    _compose(
+                        f"节点测速失败（通常是所有节点都超时），仍在用「{current}」",
+                        _fields(("原因", reason), ("时间", self._now())),
+                        _probe_table([("当前节点", before)]),
+                    ),
+                    "red",
+                    f"测速：{e}\n\n{current}：{before.summary()}",
+                ),
+                f"{reason}; delay test failed: {e}",
+            )
+            return
         candidates = sorted(
             (ms, name)
             for name, ms in delays.items()

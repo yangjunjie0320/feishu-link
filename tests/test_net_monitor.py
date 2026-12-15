@@ -37,6 +37,7 @@ class FakeController:
         self.current_mode = "rule"
         self.mode_sticks = False  # True: PATCH is accepted but the mode does not change
         self.mode_patches: list[str] = []
+        self.delay_error = False  # True: the delay test answers 504 like mihomo does
 
     async def resolve_node(self, group: str) -> str:
         if self.unavailable:
@@ -59,6 +60,8 @@ class FakeController:
         self.now = node
 
     async def group_delays(self, group: str) -> dict[str, int]:
+        if self.delay_error:
+            raise ControllerUnavailableError("controller GET /group/x/delay failed: 504")
         return dict(self.delays)
 
 
@@ -246,6 +249,24 @@ async def test_no_allowed_node_in_delay_test_alerts_directly() -> None:
 
     assert network.controller.selected == []
     assert sent_titles(sender) == ["网络监控：没有可用节点"]
+
+
+async def test_delay_test_failure_alerts_once_and_keeps_the_node() -> None:
+    monitor, network, sender = build("台湾 01", DELAYS, set())
+    network.controller.delay_error = True
+
+    await monitor.check_once()
+    await monitor.check_once()
+
+    assert network.controller.selected == []
+    assert sent_titles(sender) == ["网络监控：没有可用节点"]
+    content = sent_cards(sender)[0]["body"]["elements"][0]["content"]
+    assert "节点测速失败" in content
+
+    network.good_nodes.add("台湾 01")
+    await monitor.check_once()
+
+    assert sent_titles(sender) == ["网络监控：没有可用节点", "网络监控：代理已恢复"]
 
 
 async def test_feishu_outage_is_logged_and_reported_on_first_reconnect() -> None:
