@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote
@@ -39,9 +39,13 @@ _TARGET_LABELS = {
     "bilibili.com": "Bilibili",
     "www.tiktok.com": "TikTok",
     "tiktok.com": "TikTok",
+    "chatgpt.com": "ChatGPT",
+    "auth.openai.com": "OpenAI 登录",
+    "api.openai.com": "OpenAI",
 }
 # Path markers naming the parser endpoint a deep probe stands in for.
 _DEEP_PATH_KINDS = (
+    ("/backend-api/codex/", "Codex"),
     ("/feeds/", "RSS"),
     ("/reel/", "reel"),
     ("/p/", "post"),
@@ -50,6 +54,7 @@ _DEEP_PATH_KINDS = (
     ("/shorts/", "shorts"),
     ("/status/", "status"),
     ("/video/", "video"),
+    ("/v1/", "API"),
 )
 
 
@@ -63,14 +68,18 @@ class ProbeResult:
     status: int | None
     error: str
     elapsed_ms: int
+    # The host answered with a status configured as a refusal (region block).
+    rejected: bool = False
 
     def reachable(self) -> bool:
-        return self.status is not None
+        return self.status is not None and not self.rejected
 
     def describe(self) -> str:
         host = httpx.URL(self.url).host
         if self.status is None:
             return f"{host} 不通（{self.error}）"
+        if self.rejected:
+            return f"{host} 被拒 HTTP {self.status}"
         return f"{host} HTTP {self.status} {self.elapsed_ms}ms"
 
     def label(self) -> str:
@@ -78,6 +87,8 @@ class ProbeResult:
         return _TARGET_LABELS.get(host, host)
 
     def short_error(self) -> str:
+        if self.rejected:
+            return f"被拒 {self.status}"
         error = self.error.lower()
         if "timeout" in error or "timed out" in error:
             return "超时"
@@ -88,23 +99,28 @@ class ProbeResult:
         return "不通"
 
     def cell(self) -> str:
-        if self.status is None:
+        if not self.reachable():
             return f"失败 {self.short_error()}"
         return f"正常 {self.elapsed_ms}ms"
 
     def deep_label(self) -> str:
         path = httpx.URL(self.url).path
         kind = next((name for marker, name in _DEEP_PATH_KINDS if marker in path), path)
+        if kind == "/":
+            kind = ""
         return f"{self.label()} {kind}".strip()
 
     def describe_deep(self) -> str:
         if self.status is None:
             return f"深探测 {self.deep_label()} 不通（{self.error}）"
+        if self.rejected:
+            return f"深探测 {self.deep_label()} 被拒 HTTP {self.status}"
         return f"深探测 {self.deep_label()} HTTP {self.status} {self.elapsed_ms}ms"
 
     def deep_cell(self) -> str:
-        # Any HTTP answer, 403/404 included, proves the endpoint is reachable.
-        if self.status is None:
+        # Any HTTP answer not configured as a refusal proves the endpoint is
+        # reachable, 404 included.
+        if not self.reachable():
             return f"失败 {self.short_error()}"
         return f"可达 {self.status} {self.elapsed_ms}ms"
 
@@ -144,7 +160,9 @@ class ProbeRound:
 
     def failure_reason(self) -> str:
         for result in self.required:
-            if result.status is None:
+            if result.rejected:
+                return f"{result.label()} 被拒（HTTP {result.status}）"
+            if not result.reachable():
                 return f"{result.label()} 不通（{result.short_error()}）"
         down = [result.label() for result in self.optional if not result.reachable()]
         if down:
@@ -659,9 +677,18 @@ class NetMonitor:
         optional = self._settings.net_monitor_optional_urls
         deep = self._settings.net_monitor_deep_urls
         urls = [*required, *optional, *deep]
-        results = list(await asyncio.gather(*(self._probe(url, True) for url in urls)))
+        results = [
+            self._judge(result)
+            for result in await asyncio.gather(*(self._probe(url, True) for url in urls))
+        ]
         split = len(required) + len(optional)
         return ProbeRound(results[: len(required)], results[len(required) : split], results[split:])
+
+    def _judge(self, result: ProbeResult) -> ProbeResult:
+        refused = self._settings.net_monitor_rejected_statuses.get(httpx.URL(result.url).host, [])
+        if result.status is not None and result.status in refused:
+            return replace(result, rejected=True)
+        return result
 
     def _allowed(self, node: str) -> bool:
         if any(

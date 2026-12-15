@@ -688,3 +688,75 @@ async def test_preferred_migration_waits_out_the_cooldown() -> None:
     await monitor.check_once()
 
     assert network.controller.selected == ["台湾 01", "日本 02 家宽"]
+
+
+OPENAI_DEEP = [
+    "https://chatgpt.com/backend-api/codex/responses",
+    "https://auth.openai.com/",
+    "https://api.openai.com/v1/models",
+]
+
+
+def test_openai_deep_labels() -> None:
+    labels = [ProbeResult(url, 200, "", 1).deep_label() for url in OPENAI_DEEP]
+
+    assert labels == ["ChatGPT Codex", "OpenAI 登录", "OpenAI API"]
+
+
+async def test_configured_refusal_status_is_unreachable_and_diagnostic_in_deep() -> None:
+    monitor, network, sender = build("台湾 01", DELAYS, {"台湾 01"})
+    monitor._settings = monitor._settings.model_copy(update={
+        "net_monitor_deep_urls": OPENAI_DEEP,
+    })
+    plain = network.probe
+
+    async def region_blocked(url: str, via_proxy: bool) -> ProbeResult:
+        if url == OPENAI_DEEP[2]:
+            return ProbeResult(url, 403, "", 300)
+        if url == OPENAI_DEEP[0]:
+            return ProbeResult(url, 405, "", 200)
+        return await plain(url, via_proxy)
+
+    monitor._probe = region_blocked
+
+    probes = await monitor._probe_round()
+    await monitor.check_once()
+
+    assert probes.healthy()
+    assert [r.reachable() for r in probes.deep] == [True, True, False]
+    assert probes.deep_down()[0].rejected
+    assert dict(probes.cells())["深探测·OpenAI API"] == "失败 被拒 403"
+    assert dict(probes.cells())["深探测·ChatGPT Codex"] == "可达 405 200ms"
+    assert "深探测 OpenAI API 被拒 HTTP 403" in probes.summary()
+    assert network.controller.selected == []
+    sender.send_to_chat.assert_not_awaited()
+
+
+async def test_refused_required_target_switches_node() -> None:
+    monitor, network, sender = build("台湾 01", DELAYS, set(DELAYS))
+    monitor._settings = monitor._settings.model_copy(update={
+        "net_monitor_required_urls": [OPENAI_DEEP[2]],
+        "net_monitor_deep_urls": [],
+    })
+    plain = network.probe
+
+    async def blocked_on_taiwan(url: str, via_proxy: bool) -> ProbeResult:
+        if url == OPENAI_DEEP[2]:
+            status = 403 if network.controller.now == "台湾 01" else 401
+            return ProbeResult(url, status, "", 100)
+        return await plain(url, via_proxy)
+
+    monitor._probe = blocked_on_taiwan
+
+    await monitor.check_once()
+
+    assert network.controller.selected == ["新加坡 01"]
+    content = sent_cards(sender)[0]["body"]["elements"][0]["content"]
+    assert "OpenAI 被拒（HTTP 403）" in content
+
+
+def test_403_without_a_configured_refusal_still_counts_as_reachable() -> None:
+    result = ProbeResult("https://www.instagram.com/reel/x/", 403, "", 1)
+
+    assert result.reachable()
+    assert result.deep_cell() == "可达 403 1ms"

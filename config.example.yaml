@@ -52,6 +52,14 @@ net_monitor_deep_urls:
   - https://www.youtube.com/feeds/videos.xml?channel_id=UCvJJ_dzjViJCoLf5uKUTwoA
   - https://x.com/Saccc_c/status/2082026141620346915
   - https://www.tiktok.com/@bmwfann.1/video/7678386323341708575
+  - https://chatgpt.com/backend-api/codex/responses   # Codex model calls (ChatGPT login)
+  - https://auth.openai.com/                          # Codex token refresh
+  - https://api.openai.com/v1/models                  # API-key model calls
+# Statuses that mean the node is refused (OpenAI's 403 region block), by exact host.
+net_monitor_rejected_statuses:
+  chatgpt.com: [403]
+  auth.openai.com: [403]
+  api.openai.com: [403]
 net_monitor_chat_id: ""          # empty falls back to report_chat_id, then archive_chat_id
 
 # YouTube channel update alerts: poll channel RSS from youtube_watch.yaml, queue

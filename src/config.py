@@ -145,7 +145,18 @@ class Settings(BaseSettings):
         "https://www.youtube.com/feeds/videos.xml?channel_id=UCvJJ_dzjViJCoLf5uKUTwoA",
         "https://x.com/Saccc_c/status/2082026141620346915",
         "https://www.tiktok.com/@bmwfann.1/video/7678386323341708575",
+        # Codex and OpenClaw model calls (ChatGPT login, token refresh, API key).
+        "https://chatgpt.com/backend-api/codex/responses",
+        "https://auth.openai.com/",
+        "https://api.openai.com/v1/models",
     ]
+    # HTTP statuses that mean the node is refused (e.g. OpenAI's 403 region
+    # block) rather than reachable, by exact host. Any other status passes.
+    net_monitor_rejected_statuses: dict[str, list[int]] = {
+        "chatgpt.com": [403],
+        "auth.openai.com": [403],
+        "api.openai.com": [403],
+    }
     net_monitor_feishu_url: str = "https://open.feishu.cn"
     net_monitor_chat_id: str = ""  # empty falls back to report_chat_id, then archive_chat_id
 
