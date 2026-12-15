@@ -630,3 +630,61 @@ async def test_switch_tries_preferred_nodes_before_faster_ones() -> None:
 
     assert network.controller.selected == ["日本 02 家宽"]
     assert sent_titles(sender) == ["网络监控：已切换节点"]
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+RESIDENTIAL = {"日本 01 家宽": 10, "台湾 02 家宽": 50, "台湾 03 家宽": 70}
+
+
+async def test_recently_failed_fast_node_is_tried_last() -> None:
+    monitor, network, _ = build("日本 01 家宽", RESIDENTIAL, {"台湾 02 家宽", "台湾 03 家宽"})
+    prefer_residential(monitor)
+    monitor._clock = Clock()
+
+    await monitor.check_once()
+    # The fast node comes back, but it failed minutes ago.
+    network.good_nodes = {"日本 01 家宽", "台湾 03 家宽"}
+    await monitor.check_once()
+
+    assert network.controller.selected == ["台湾 02 家宽", "台湾 03 家宽"]
+
+
+@pytest.mark.parametrize(("cooldown", "advance"), [(10800.0, 10801.0), (0.0, 0.0)])
+async def test_cooldown_expires_and_can_be_disabled(cooldown: float, advance: float) -> None:
+    monitor, network, _ = build("日本 01 家宽", RESIDENTIAL, {"台湾 02 家宽", "台湾 03 家宽"})
+    prefer_residential(monitor, net_monitor_node_cooldown_seconds=cooldown)
+    clock = Clock()
+    monitor._clock = clock
+
+    await monitor.check_once()
+    clock.now += advance
+    network.good_nodes = {"日本 01 家宽", "台湾 03 家宽"}
+    await monitor.check_once()
+
+    assert network.controller.selected == ["台湾 02 家宽", "日本 01 家宽"]
+
+
+async def test_preferred_migration_waits_out_the_cooldown() -> None:
+    delays = {"台湾 01": 100, "日本 02 家宽": 200}
+    monitor, network, _ = build("日本 02 家宽", delays, {"台湾 01"})
+    prefer_residential(monitor)
+    clock = Clock()
+    monitor._clock = clock
+
+    await monitor.check_once()
+    network.good_nodes = set(delays)
+    await monitor.check_once()
+
+    assert network.controller.selected == ["台湾 01"]
+
+    clock.now += 10801.0
+    await monitor.check_once()
+
+    assert network.controller.selected == ["台湾 01", "日本 02 家宽"]

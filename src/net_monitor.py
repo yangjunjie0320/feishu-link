@@ -287,12 +287,15 @@ class NetMonitor:
         controller: MihomoController | None = None,
         probe: Probe | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._settings = settings
         self._sender = sender
         self._controller = controller or MihomoController(settings)
         self._probe = probe or (lambda url, via_proxy: probe_url(settings, url, via_proxy))
         self._sleep = sleep
+        self._clock = clock
+        self._failed_at: dict[str, float] = {}
         self._zone = tz.gettz(settings.report_timezone)
         self._feishu_down_since: datetime | None = None
         self._pending: list[Notice] = []
@@ -351,6 +354,8 @@ class NetMonitor:
             await self._sleep(self._settings.net_monitor_confirm_delay_seconds)
             node = await self._controller.resolve_node(self._settings.net_monitor_selector_group)
             probes = await self._probe_round()
+            if not probes.healthy():
+                self._mark_failed(node)
 
         if probes.healthy() and self._allowed(node):
             if await self._migrate_to_preferred(node):
@@ -452,7 +457,10 @@ class NetMonitor:
         preferred = [
             name
             for name in members
-            if name != current and self._allowed(name) and self._preferred(name)
+            if name != current
+            and self._allowed(name)
+            and self._preferred(name)
+            and not self._cooling(name)
         ][: self._settings.net_monitor_max_switch_attempts]
         if not preferred:
             return False
@@ -466,6 +474,7 @@ class NetMonitor:
                     current, name,
                 )
                 return True
+            self._mark_failed(name)
         await self._controller.select(group, current)
         logger.warning("net monitor preferred migration failed, kept %s", current)
         return False
@@ -498,7 +507,15 @@ class NetMonitor:
             for name, ms in delays.items()
             if name != current and self._allowed(name)
         )
-        candidates.sort(key=lambda item: (0 if self._preferred(item[1]) else 1, item[0]))
+        # Nodes that failed recently go last, so one flaky fast node is not
+        # picked again on every switch; then preferred nodes, then delay.
+        candidates.sort(
+            key=lambda item: (
+                self._cooling(item[1]),
+                0 if self._preferred(item[1]) else 1,
+                item[0],
+            )
+        )
         candidates = candidates[: self._settings.net_monitor_max_switch_attempts]
         if not candidates:
             await self._alert_outage(
@@ -544,6 +561,7 @@ class NetMonitor:
                 )
                 self._outage_alerted = False
                 return
+            self._mark_failed(name)
             attempts.append((name, probes))
 
         restored = original or current
@@ -658,6 +676,15 @@ class NetMonitor:
         if not patterns:
             return False
         return any(re.search(pattern, node) for pattern in patterns)
+
+    def _mark_failed(self, node: str) -> None:
+        if node:
+            self._failed_at[node] = self._clock()
+
+    def _cooling(self, node: str) -> bool:
+        cooldown = self._settings.net_monitor_node_cooldown_seconds
+        failed_at = self._failed_at.get(node)
+        return cooldown > 0 and failed_at is not None and self._clock() - failed_at < cooldown
 
     def _now_dt(self) -> datetime:
         return datetime.now(tz=self._zone)

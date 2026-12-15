@@ -121,6 +121,9 @@ class Settings(BaseSettings):
     net_monitor_excluded_node_patterns: list[str] = []
     net_monitor_preferred_node_patterns: list[str] = []
     net_monitor_max_switch_attempts: int = Field(default=5, ge=1)
+    # A node that failed its probes is tried after every other candidate, and
+    # skipped by preferred-node migration, for this long. 0 disables.
+    net_monitor_node_cooldown_seconds: float = Field(default=10800.0, ge=0)
     # The core must run in this mode; anything else (e.g. "direct" after a
     # TgfishVPN restart) bypasses every node and is patched back. Empty disables.
     net_monitor_expected_mode: str = "rule"
